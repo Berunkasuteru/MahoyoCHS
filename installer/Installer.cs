@@ -1,0 +1,823 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Microsoft.Win32;
+
+internal sealed class Manifest
+{
+    public string app_id { get; set; }
+    public string build_id { get; set; }
+    public Dictionary<string, string> original_sha256 { get; set; }
+    public Dictionary<string, Dictionary<string, string>> installed_sha256 { get; set; }
+    public Dictionary<string, Artifact> artifacts { get; set; }
+}
+
+internal sealed class Artifact
+{
+    public int bytes { get; set; }
+    public string sha256 { get; set; }
+}
+
+internal sealed class Bundle : IDisposable
+{
+    private readonly ZipArchive archive;
+    internal readonly Manifest Manifest;
+
+    internal Bundle()
+    {
+        archive = new ZipArchive(typeof(Bundle).Assembly.GetManifestResourceStream("MahoyoCHS.Payload"));
+        try
+        {
+            Manifest = new JavaScriptSerializer().Deserialize<Manifest>(ReadText("payload/manifest.json"));
+            Installer.Require(Manifest.app_id == SteamLibrary.AppId && Manifest.build_id == SteamLibrary.BuildId,
+                "补丁清单中的Steam版本不受支持。");
+        }
+        catch
+        {
+            archive.Dispose();
+            throw;
+        }
+    }
+
+    private ZipArchiveEntry Entry(string name)
+    {
+        ZipArchiveEntry entry = archive.GetEntry(name);
+        if (entry == null) throw new InvalidDataException("安装程序缺少资源：" + name);
+        return entry;
+    }
+
+    private string ReadText(string name)
+    {
+        using (var reader = new StreamReader(Entry(name).Open(), Encoding.UTF8))
+            return reader.ReadToEnd();
+    }
+
+    internal byte[] ReadArtifact(string name)
+    {
+        Artifact expected = Manifest.artifacts[name];
+        ZipArchiveEntry entry = Entry("payload/" + name);
+        Installer.Require(entry.Length == expected.bytes, "补丁资源大小与清单不符，文件为：" + name);
+        using (var reader = new BinaryReader(entry.Open()))
+        {
+            byte[] bytes = reader.ReadBytes(expected.bytes);
+            Installer.Require(bytes.Length == expected.bytes && Installer.HashBytes(bytes) == expected.sha256,
+                "补丁资源SHA-256与清单不符，文件为：" + name);
+            return bytes;
+        }
+    }
+
+    public void Dispose()
+    {
+        archive.Dispose();
+    }
+}
+
+internal static class SteamLibrary
+{
+    internal const string AppId = "2052410";
+    internal const string BuildId = "13060638";
+    private const string AppManifest = "appmanifest_" + AppId + ".acf";
+    private static readonly string[] RegistryPaths = {
+        @"HKEY_CURRENT_USER\SOFTWARE\Valve\Steam",
+        @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam",
+        @"HKEY_LOCAL_MACHINE\SOFTWARE\Valve\Steam",
+    };
+
+    internal static string Find()
+    {
+        var libraries = new List<string>();
+        foreach (string key in RegistryPaths)
+        {
+            string root = Registry.GetValue(key, key == RegistryPaths[0] ? "SteamPath" : "InstallPath", null) as string;
+            if (String.IsNullOrWhiteSpace(root)) continue;
+            libraries.Add(root);
+            string list = Path.Combine(root, "steamapps", "libraryfolders.vdf");
+            if (!File.Exists(list)) continue;
+            try
+            {
+                var folders = (Dictionary<string, object>)ReadVdf(list)["libraryfolders"];
+                foreach (var folder in folders)
+                {
+                    int number;
+                    if (!Int32.TryParse(folder.Key, out number)) continue;
+                    var properties = folder.Value as Dictionary<string, object>;
+                    object path;
+                    if (properties == null) path = folder.Value;
+                    else properties.TryGetValue("path", out path);
+                    var library = path as string;
+                    if (!String.IsNullOrEmpty(library) && Path.IsPathRooted(library)) libraries.Add(library);
+                }
+            }
+            catch (Exception error)
+            {
+                if (!IsDiscoveryFailure(error)) throw;
+            }
+        }
+        foreach (string library in libraries.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string steamapps = Path.Combine(library, "steamapps");
+            string manifest = Path.Combine(steamapps, AppManifest);
+            if (!File.Exists(manifest)) continue;
+            try
+            {
+                var app = ReadApp(manifest);
+                string folder = app["installdir"] as string;
+                if ((string)app["appid"] != AppId || String.IsNullOrEmpty(folder) ||
+                    folder != Path.GetFileName(folder) || folder == "." || folder == "..") continue;
+                string game = Path.Combine(steamapps, "common", folder);
+                if (Directory.Exists(game)) return game;
+            }
+            catch (Exception error)
+            {
+                if (!IsDiscoveryFailure(error)) throw;
+            }
+        }
+        return null;
+    }
+
+    private static bool IsDiscoveryFailure(Exception error)
+    {
+        return error is IOException || error is UnauthorizedAccessException || error is InvalidDataException ||
+               error is InvalidCastException || error is KeyNotFoundException;
+    }
+
+    internal static DirectoryInfo Verify(string game)
+    {
+        Installer.Require(!String.IsNullOrWhiteSpace(game), "请先选择Steam游戏目录。");
+        var path = new DirectoryInfo(Path.GetFullPath(game.Trim().Trim('"')));
+        DirectoryInfo common = path.Parent;
+        Installer.Require(path.Exists && common != null && common.Parent != null &&
+            common.Name.Equals("common", StringComparison.OrdinalIgnoreCase) &&
+            common.Parent.Name.Equals("steamapps", StringComparison.OrdinalIgnoreCase),
+            "请选择steamapps\\common下的游戏目录。");
+        string manifest = Path.Combine(common.Parent.FullName, AppManifest);
+        Installer.Require(File.Exists(manifest), "找不到Steam应用清单：" + AppManifest);
+        var app = ReadApp(manifest);
+        object appIdObj = null, installDirObj = null, buildIdObj = null;
+        Installer.Require(app.TryGetValue("appid", out appIdObj) &&
+            app.TryGetValue("installdir", out installDirObj) &&
+            app.TryGetValue("buildid", out buildIdObj),
+            "Steam应用清单缺少必要字段，请确认游戏已完整安装。");
+        string appId = appIdObj as string;
+        string installDir = installDirObj as string;
+        string buildId = buildIdObj as string;
+        Installer.Require(appId == AppId &&
+            path.Name.Equals(installDir, StringComparison.OrdinalIgnoreCase),
+            "所选游戏目录与Steam应用清单不符。");
+        Installer.Require(buildId == BuildId, "本补丁仅支持Steam Build ID " + BuildId +
+            "，所选游戏的Build ID为" + (buildId ?? "未知") + "。");
+        return path;
+    }
+
+    private static Dictionary<string, object> ReadApp(string path)
+    {
+        object state;
+        var app = ReadVdf(path).TryGetValue("AppState", out state) ? state as Dictionary<string, object> : null;
+        Installer.Require(app != null, "Steam应用清单格式无法识别，请确认游戏已完整安装。");
+        return app;
+    }
+
+    private static Dictionary<string, object> ReadVdf(string path)
+    {
+        string[] tokens = Regex.Matches(File.ReadAllText(path), "//[^\\r\\n]*|\"(?:\\\\.|[^\"\\\\])*\"|[{}]|[^{}\\s\"]+")
+            .Cast<Match>().Select(match => match.Value).Where(token => !token.StartsWith("//", StringComparison.Ordinal))
+            .ToArray();
+        int position = 0;
+        return ReadSection(tokens, ref position, false);
+    }
+
+    private static string Unquote(string token)
+    {
+        return token[0] == '"' ? Regex.Replace(token.Substring(1, token.Length - 2), "\\\\([\\\\\"])", "$1") : token;
+    }
+
+    private static Dictionary<string, object> ReadSection(string[] tokens, ref int position, bool nested)
+    {
+        var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        while (position < tokens.Length)
+        {
+            string key = tokens[position++];
+            if (key == "}" && nested) return values;
+            Installer.Require(key != "{" && key != "}" && position < tokens.Length,
+                "Steam应用清单中的键值项不完整。");
+            string value = tokens[position++];
+            Installer.Require(value != "}", "Steam应用清单中的键缺少对应值。");
+            values[Unquote(key)] = value == "{" ? (object)ReadSection(tokens, ref position, true) : Unquote(value);
+        }
+        Installer.Require(!nested, "Steam应用清单缺少右花括号。");
+        return values;
+    }
+}
+
+internal static class Installer
+{
+    private static readonly string[] Archives = { "data00100.hfa", "data00200.hfa" };
+    private const string Ctd = "script_text_zc.ctd";
+    private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性。";
+
+    internal static void Run(string path, bool install, bool redraw, bool japaneseVisuals, Action<string> log, Func<string, bool> confirmLegacy)
+    {
+        using (var mutex = new Mutex(false, @"Local\MahoyoCHS-2052410"))
+        {
+            bool held;
+            try { held = mutex.WaitOne(0); }
+            catch (AbandonedMutexException) { held = true; }
+            Require(held, "已有一个MahoyoCHS安装或卸载操作正在进行。");
+            try { Apply(SteamLibrary.Verify(path), install, redraw, japaneseVisuals, log, confirmLegacy); }
+            finally { mutex.ReleaseMutex(); }
+        }
+    }
+
+    private static void Apply(DirectoryInfo game, bool install, bool redraw, bool japaneseVisuals, Action<string> log, Func<string, bool> confirmLegacy)
+    {
+        VerifyGameClosed();
+        LegacyMigration migration = install ? LegacyMigration.Inspect(game.FullName) : null;
+        VisualRedirects visuals = VisualRedirects.Prepare(game.FullName, install && japaneseVisuals);
+        using (var bundle = new Bundle())
+        {
+            Dictionary<string, string> original = bundle.Manifest.original_sha256;
+            Dictionary<string, Dictionary<string, string>> installed = bundle.Manifest.installed_sha256;
+            var before = Archives.ToDictionary(name => name, name => HashFile(Path.Combine(game.FullName, name)));
+            bool clean = Archives.All(name => before[name] == original[name]);
+            if (!install && clean)
+            {
+                if (visuals.HasChanges)
+                {
+                    visuals.Apply(log);
+                    log("卸载成功。已还原日文原版OP与标题Logo改动。");
+                }
+                else
+                {
+                    log("两个封包已经是原版。");
+                }
+                return;
+            }
+
+            string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+            Dictionary<string, string> after = install ? installed[redraw ? "redraw" : "original"] : original;
+            if (install)
+            {
+                bool alreadyInstalled = Archives.All(name => before[name] == after[name]);
+                Require(clean || alreadyInstalled, "游戏封包与原版不符。如果是本安装器的另一种选项装的，请先卸载再安装；如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
+                if (migration != null)
+                {
+                    Require(confirmLegacy != null, "检测到可迁移的旧版澄空Steam移植。请在图形界面确认，或使用--migrate-legacy。");
+                    Require(confirmLegacy(migration.Preview()), "已取消迁移。");
+                }
+                if (alreadyInstalled) VerifyBackups(backup, original);
+                if (alreadyInstalled && migration == null)
+                {
+                    if (visuals.HasChanges)
+                    {
+                        visuals.Apply(log);
+                        log(japaneseVisuals ? "本版补丁已安装，已切换为日文原版OP与标题Logo。"
+                                            : "本版补丁已安装，已恢复简体中文OP与标题Logo。");
+                    }
+                    else
+                    {
+                        log("本版补丁已安装。");
+                    }
+                    return;
+                }
+                if (clean)
+                {
+                    log("正在校验并备份原版封包。");
+                    SaveBackups(game.FullName, backup, original);
+                    log("原版封包已备份到：" + backup);
+                }
+            }
+            else
+            {
+                foreach (string name in Archives)
+                    Require(before[name] == original[name] || before[name] == installed["original"][name] ||
+                            before[name] == installed["redraw"][name],
+                            "当前封包SHA-256无法识别，文件为：" + name + "。" + SteamRepair);
+                VerifyBackups(backup, original);
+                log("正在准备还原原版封包。");
+            }
+
+            string stage = Path.Combine(game.Parent.FullName, ".mahoyochs-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            bool keepStage = false;
+            bool archivesCommitted = false;
+            try
+            {
+                foreach (string name in Archives.Where(name => before[name] != after[name]))
+                {
+                    string target = Path.Combine(stage, name);
+                    if (install)
+                    {
+                        log("正在重建" + name);
+                        StageArchive(Path.Combine(game.FullName, name), target, bundle, name, redraw, original[name]);
+                    }
+                    else CopyArchive(Path.Combine(backup, name), target);
+                    Require(HashFile(target) == after[name], "新封包的SHA-256与清单不符，文件为：" + name);
+                }
+                if (migration != null)
+                {
+                    VerifyGameClosed();
+                    migration.Move(backup, log);
+                }
+                ReplaceArchives(game.FullName, stage, before, after, ref keepStage, log);
+                archivesCommitted = true;
+                if (visuals.HasChanges)
+                {
+                    try
+                    {
+                        VerifyGameClosed();
+                        visuals.Apply(log);
+                    }
+                    catch (Exception visualError)
+                    {
+                        throw new IOException((install ? "主封包已安装，只有OP/标题Logo没有切换成功，可再次点击「安装」重试。"
+                                                       : "主封包已还原，只有OP/标题Logo没有还原成功，可再次点击「卸载」重试。") +
+                                              visualError.Message, visualError);
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                // Once the archives are replaced and verified, moved legacy files must stay in the backup.
+                if (migration != null && !archivesCommitted)
+                {
+                    try { migration.Rollback(log); }
+                    catch (IOException recovery) { throw new IOException(error.Message + " " + recovery.Message, error); }
+                }
+                throw;
+            }
+            finally
+            {
+                if (!keepStage) CleanStage(stage, log);
+            }
+            log(install ? "安装成功。请从Steam启动游戏，并选择简体中文。"
+                        : "卸载成功。原版封包均已还原并通过校验。");
+        }
+    }
+
+    private static void VerifyGameClosed()
+    {
+        foreach (string name in new[] { "WoH", "WoH.steam" })
+        {
+            Process[] processes = Process.GetProcessesByName(name);
+            foreach (Process process in processes) process.Dispose();
+            Require(processes.Length == 0, "请先关闭游戏。");
+        }
+    }
+
+    private static void VerifyBackups(string directory, Dictionary<string, string> original)
+    {
+        foreach (string name in Archives)
+        {
+            string path = Path.Combine(directory, name);
+            Require(File.Exists(path), "找不到原版封包备份：" + path + "。" + SteamRepair);
+            Require(HashFile(path) == original[name], "原版备份SHA-256校验失败，文件为：" + path + "。" + SteamRepair);
+        }
+    }
+
+    private static void SaveBackups(string game, string directory, Dictionary<string, string> original)
+    {
+        foreach (string name in Archives)
+        {
+            string path = Path.Combine(directory, name);
+            if (File.Exists(path))
+                Require(HashFile(path) == original[name], "已有的原版备份SHA-256校验失败，文件为：" + path);
+        }
+        Directory.CreateDirectory(directory);
+        foreach (string name in Archives)
+        {
+            string path = Path.Combine(directory, name);
+            if (File.Exists(path)) continue;
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                CopyArchive(Path.Combine(game, name), temporary);
+                Require(HashFile(temporary) == original[name], "新建的原版备份校验失败，文件为：" + name);
+                File.Move(temporary, path);
+            }
+            finally { File.Delete(temporary); }
+        }
+    }
+
+    private static void CopyArchive(string source, string destination)
+    {
+        using (var input = File.OpenRead(source))
+        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            input.CopyTo(output);
+            output.Flush(true);
+        }
+    }
+
+    private static void ReplaceArchives(string game, string stage, Dictionary<string, string> before,
+        Dictionary<string, string> after, ref bool keepStage, Action<string> log)
+    {
+        VerifyGameClosed();
+        foreach (string name in Archives)
+            Require(HashFile(Path.Combine(game, name)) == before[name], "替换前封包发生了变化，文件为：" + name);
+        string[] pending = Archives.Where(name => before[name] != after[name]).ToArray();
+        try
+        {
+            foreach (string name in pending)
+            {
+                File.Replace(Path.Combine(stage, name), Path.Combine(game, name), Path.Combine(stage, name + ".rollback"));
+                log("已替换" + name);
+            }
+            foreach (string name in pending)
+                Require(HashFile(Path.Combine(game, name)) == after[name], "替换后SHA-256校验失败，文件为：" + name);
+        }
+        catch (Exception failure)
+        {
+            var problems = new List<string>();
+            foreach (string name in pending.Reverse())
+            {
+                string rollback = Path.Combine(stage, name + ".rollback");
+                string target = Path.Combine(game, name);
+                try
+                {
+                    if (File.Exists(rollback))
+                    {
+                        if (File.Exists(target)) File.Replace(rollback, target, null);
+                        else File.Move(rollback, target);
+                    }
+                    Require(HashFile(target) == before[name], "还原后SHA-256校验失败，文件为：" + name);
+                }
+                catch (Exception error) { problems.Add(name + "：" + error.Message); }
+            }
+            keepStage = problems.Count != 0;
+            string recovery = keepStage ? "恢复文件位于：" + stage + "。" + String.Join("；", problems)
+                                       : "已还原替换前的封包，并通过校验。";
+            throw new IOException("封包替换失败。" + failure.Message + recovery, failure);
+        }
+    }
+
+    private static void CleanStage(string stage, Action<string> log)
+    {
+        try
+        {
+            foreach (string name in Archives)
+            {
+                File.Delete(Path.Combine(stage, name));
+                File.Delete(Path.Combine(stage, name + ".rollback"));
+            }
+            Directory.Delete(stage);
+        }
+        catch (IOException error) { log("暂存文件仍在：" + stage + "。" + error.Message); }
+        catch (UnauthorizedAccessException error) { log("暂存文件仍在：" + stage + "。" + error.Message); }
+    }
+
+    private static void StageArchive(string original, string target, Bundle bundle, string archiveName, bool redraw, string expected)
+    {
+        byte[] data = File.ReadAllBytes(original);
+        Require(HashBytes(data) == expected, "原版封包在校验后发生了变化，文件为：" + archiveName);
+        Require(data.Length >= 16 && Encoding.ASCII.GetString(data, 0, 12) == "HUNEXGGEFA10", "HFA文件头无效。");
+        uint count = BitConverter.ToUInt32(data, 12);
+        long indexSize = 16L + 128L * count;
+        Require(indexSize <= data.Length, "HFA索引超出封包范围。");
+        var index = new byte[(int)indexSize];
+        Buffer.BlockCopy(data, 0, index, 0, index.Length);
+        var replacements = new HashSet<string>(StringComparer.Ordinal);
+        if (archiveName == Archives[1]) replacements.Add(Ctd);
+        else
+        {
+            for (int i = 0; i < 35; ++i)
+                replacements.Add("FONT_zc_" + i.ToString("000", CultureInfo.InvariantCulture) + ".mzp");
+            for (int i = 0; i < 13; ++i)
+                replacements.Add("FONT_zc_font3_" + i.ToString("00", CultureInfo.InvariantCulture) + ".mzp");
+            if (redraw)
+            {
+                replacements.Add("FONT_zc_H00.mzp");
+                replacements.Add("FONT_zc_H01.mzp");
+            }
+        }
+        using (var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.Position = index.Length;
+            long end = indexSize;
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < count; ++i)
+            {
+                int record = 16 + 128 * i;
+                string name = Encoding.ASCII.GetString(data, record, 96).Split('\0')[0];
+                long start = indexSize + BitConverter.ToUInt32(data, record + 96);
+                uint size = BitConverter.ToUInt32(data, record + 100);
+                Require(name.Length != 0 && names.Add(name) && start == end && start + size <= data.Length,
+                    "HFA条目无效，条目名为：" + name);
+                end = start + size;
+                long offset = file.Position - index.Length;
+                if (replacements.Remove(name))
+                {
+                    if (name == Ctd)
+                    {
+                        byte[] payload = bundle.ReadArtifact(Ctd);
+                        file.Write(payload, 0, payload.Length);
+                    }
+                    else WriteFont(file, data, (int)start, size, bundle.ReadArtifact(Path.ChangeExtension(name, ".mzx")));
+                }
+                else file.Write(data, (int)start, (int)size);
+                Buffer.BlockCopy(BitConverter.GetBytes(checked((uint)offset)), 0, index, record + 96, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(checked((uint)(file.Position - index.Length - offset))), 0, index, record + 100, 4);
+            }
+            Require(replacements.Count == 0 && end == data.Length, "HFA条目缺失，或有未编入索引的数据。");
+            file.Position = 0;
+            file.Write(index, 0, index.Length);
+            file.Flush(true);
+        }
+    }
+
+    private static void WriteFont(Stream file, byte[] source, int offset, uint length, byte[] pixels)
+    {
+        const int headerSize = 0x430;
+        Require(length >= headerSize && Encoding.ASCII.GetString(source, offset, 6) == "mrgd00", "字库MZP文件头无效。");
+        var header = new byte[headerSize];
+        Buffer.BlockCopy(source, offset, header, 0, header.Length);
+        Buffer.BlockCopy(BitConverter.GetBytes(checked((ushort)((0x418 + pixels.Length + 0x7ff) >> 11))), 0, header, 20, 2);
+        Buffer.BlockCopy(BitConverter.GetBytes((ushort)(pixels.Length & 0xffff)), 0, header, 22, 2);
+        file.Write(header, 0, header.Length);
+        file.Write(pixels, 0, pixels.Length);
+        int padding = 8 - (headerSize + pixels.Length) % 8;
+        for (int i = 0; i < padding; ++i) file.WriteByte(255);
+    }
+
+    internal static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidDataException(message);
+    }
+
+    internal static string HashBytes(byte[] bytes)
+    {
+        using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes));
+    }
+
+    internal static string HashFile(string path)
+    {
+        using (var stream = File.OpenRead(path))
+        using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(stream));
+    }
+
+    private static string Hex(byte[] bytes)
+    {
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+}
+
+internal sealed class VisualRedirects
+{
+    private sealed class EntryPatch
+    {
+        internal readonly string Name;
+        internal readonly int RecordOffset;
+        internal readonly uint OriginalOffset;
+        internal readonly uint OriginalSize;
+        internal readonly uint JapaneseOffset;
+        internal readonly uint JapaneseSize;
+
+        internal EntryPatch(string name, int recordOffset, uint originalOffset, uint originalSize, uint japaneseOffset, uint japaneseSize)
+        {
+            Name = name;
+            RecordOffset = recordOffset;
+            OriginalOffset = originalOffset;
+            OriginalSize = originalSize;
+            JapaneseOffset = japaneseOffset;
+            JapaneseSize = japaneseSize;
+        }
+    }
+
+    private sealed class ArchiveSpec
+    {
+        internal readonly string FileName;
+        internal readonly string Label;
+        internal readonly int HeaderLength;
+        internal readonly string OriginalHeaderSha256;
+        internal readonly string RedirectedHeaderSha256;
+        internal readonly EntryPatch[] Patches;
+
+        internal ArchiveSpec(string fileName, string label, int headerLength, string originalHeaderSha256,
+            string redirectedHeaderSha256, EntryPatch[] patches)
+        {
+            FileName = fileName;
+            Label = label;
+            HeaderLength = headerLength;
+            OriginalHeaderSha256 = originalHeaderSha256;
+            RedirectedHeaderSha256 = redirectedHeaderSha256;
+            Patches = patches;
+        }
+    }
+
+    private sealed class PendingChange
+    {
+        internal readonly ArchiveSpec Spec;
+        internal readonly string Path;
+        internal readonly byte[] BeforeHeader;
+        internal readonly byte[] AfterHeader;
+        internal readonly string BeforeSha256;
+        internal readonly string AfterSha256;
+
+        internal PendingChange(ArchiveSpec spec, string path, byte[] beforeHeader, byte[] afterHeader,
+            string beforeSha256, string afterSha256)
+        {
+            Spec = spec;
+            Path = path;
+            BeforeHeader = beforeHeader;
+            AfterHeader = afterHeader;
+            BeforeSha256 = beforeSha256;
+            AfterSha256 = afterSha256;
+        }
+    }
+
+    // Verified against Steam 1.1 (App ID 2052410, Build ID 13060638).
+    private static readonly ArchiveSpec[] Specs =
+    {
+        new ArchiveSpec(
+            "data00000.hfa",
+            "日文原版标题Logo",
+            140048,
+            "e325724707d050536fbf1850eaea040ec16626f42e718e0e2afe72b442ced02c",
+            "48f3d1287b0c372aff73b8cbae99e49a575d2a1e9df61f12c03739043c103c7e",
+            new[]
+            {
+                new EntryPatch("title_titlelogo_zc.cbg", 9616, 22954059u, 328244u, 22555442u, 398617u),
+                new EntryPatch("title_titlelogo_b_zc.cbg", 10128, 24283763u, 285437u, 23882967u, 400796u),
+            }),
+        new ArchiveSpec(
+            "data02900.hfa",
+            "日文原版OP",
+            528,
+            "52ea234c29b4315cf6f389e16f95a9a31681900ae5a1d17d2e8160c448ca8ac8",
+            "8b7b687a9d2c4207f27025581573dca624d04b8e7cc9553995113f50c352ccf3",
+            new[]
+            {
+                new EntryPatch("opening_zc.mp4", 272, 783887546u, 391673487u, 391775502u, 392112044u),
+            }),
+    };
+
+    private readonly List<PendingChange> changes;
+    private readonly bool redirectToJapanese;
+
+    private VisualRedirects(List<PendingChange> changes, bool redirectToJapanese)
+    {
+        this.changes = changes;
+        this.redirectToJapanese = redirectToJapanese;
+    }
+
+    internal bool HasChanges { get { return changes.Count != 0; } }
+
+    internal static VisualRedirects Prepare(string game, bool redirectToJapanese)
+    {
+        var pending = new List<PendingChange>();
+        foreach (ArchiveSpec spec in Specs)
+        {
+            string file = Path.Combine(game, spec.FileName);
+            if (!File.Exists(file))
+            {
+                if (!redirectToJapanese) continue;
+                throw new InvalidDataException("找不到游戏封包" + spec.FileName + "，无法切换" + spec.Label + "。");
+            }
+            byte[] header = ReadHeader(file, spec.HeaderLength);
+            string currentSha = header == null ? null : Installer.HashBytes(header);
+            bool isOriginal = currentSha == spec.OriginalHeaderSha256;
+            bool isRedirected = currentSha == spec.RedirectedHeaderSha256;
+            if (redirectToJapanese)
+            {
+                if (isRedirected) continue;
+                Installer.Require(isOriginal, spec.FileName + "索引头与Steam 1.1原版不符（可能被其他Mod改过），无法切换" + spec.Label + "。本次未修改任何文件；可取消勾选该选项后重试，或在Steam中验证游戏文件的完整性。");
+                Installer.Require((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0, "暂不处理链接文件：" + spec.FileName);
+                byte[] next = BuildHeader(header, spec, true);
+                Installer.Require(Installer.HashBytes(next) == spec.RedirectedHeaderSha256, spec.FileName + "索引头构建校验失败。");
+                EnsureWritable(file, spec.FileName);
+                pending.Add(new PendingChange(spec, file, header, next, spec.OriginalHeaderSha256, spec.RedirectedHeaderSha256));
+            }
+            else
+            {
+                if (!isRedirected) continue;
+                Installer.Require((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0, "暂不处理链接文件：" + spec.FileName);
+                byte[] next = BuildHeader(header, spec, false);
+                Installer.Require(Installer.HashBytes(next) == spec.OriginalHeaderSha256, spec.FileName + "原版索引头构建校验失败。");
+                EnsureWritable(file, spec.FileName);
+                pending.Add(new PendingChange(spec, file, header, next, spec.RedirectedHeaderSha256, spec.OriginalHeaderSha256));
+            }
+        }
+        return new VisualRedirects(pending, redirectToJapanese);
+    }
+
+    internal void Apply(Action<string> log)
+    {
+        var applied = new List<PendingChange>();
+        try
+        {
+            foreach (PendingChange change in changes)
+            {
+                WriteHeader(change.Path, change.BeforeSha256, change.AfterHeader, change.AfterSha256);
+                applied.Add(change);
+                log((redirectToJapanese ? "已切换为" : "已恢复原版：") + change.Spec.Label + "（" + change.Spec.FileName + "）");
+            }
+        }
+        catch (Exception failure)
+        {
+            var problems = new List<string>();
+            for (int i = applied.Count - 1; i >= 0; --i)
+            {
+                PendingChange change = applied[i];
+                try { WriteHeader(change.Path, change.AfterSha256, change.BeforeHeader, change.BeforeSha256); }
+                catch (Exception error) { problems.Add(change.Spec.FileName + " " + error.Message); }
+            }
+            string note = problems.Count == 0 ? "已还原索引头改动。" : "部分索引头未能还原：" + String.Join("；", problems);
+            throw new IOException("切换OP/标题Logo失败。" + failure.Message + note, failure);
+        }
+    }
+
+    // Fail before any write if a header cannot be modified (read-only, locked by another program).
+    private static void EnsureWritable(string path, string name)
+    {
+        try { using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+        catch (UnauthorizedAccessException error) { throw new IOException("无法写入" + name + "，请确认文件未被设为只读。", error); }
+        catch (IOException error) { throw new IOException("无法写入" + name + "，请确认文件未被其他程序占用。", error); }
+    }
+
+    private static byte[] ReadHeader(string path, int length)
+    {
+        using (var stream = File.OpenRead(path))
+        {
+            if (stream.Length < length) return null;
+            var buffer = new byte[length];
+            int total = 0;
+            while (total < length)
+            {
+                int read = stream.Read(buffer, total, length - total);
+                if (read == 0) return null;
+                total += read;
+            }
+            return buffer;
+        }
+    }
+
+    private static byte[] BuildHeader(byte[] source, ArchiveSpec spec, bool toJapanese)
+    {
+        var buffer = new byte[source.Length];
+        Buffer.BlockCopy(source, 0, buffer, 0, source.Length);
+        foreach (EntryPatch patch in spec.Patches)
+        {
+            string actual = Encoding.ASCII.GetString(buffer, patch.RecordOffset, 96).Split('\0')[0];
+            Installer.Require(actual == patch.Name, spec.FileName + "索引项不匹配：" + patch.Name);
+            uint offset = toJapanese ? patch.JapaneseOffset : patch.OriginalOffset;
+            uint size = toJapanese ? patch.JapaneseSize : patch.OriginalSize;
+            Buffer.BlockCopy(BitConverter.GetBytes(offset), 0, buffer, patch.RecordOffset + 96, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(size), 0, buffer, patch.RecordOffset + 100, 4);
+        }
+        return buffer;
+    }
+
+    private static void WriteHeader(string path, string expectedBeforeSha, byte[] newHeader, string expectedAfterSha)
+    {
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Installer.Require(stream.Length >= newHeader.Length, "封包长度异常：" + Path.GetFileName(path));
+            var current = new byte[newHeader.Length];
+            int total = 0;
+            while (total < current.Length)
+            {
+                int read = stream.Read(current, total, current.Length - total);
+                Installer.Require(read > 0, "读取封包头失败：" + Path.GetFileName(path));
+                total += read;
+            }
+            Installer.Require(Installer.HashBytes(current) == expectedBeforeSha, "写入前封包头发生变化：" + Path.GetFileName(path));
+            byte[] before = (byte[])current.Clone();
+            try
+            {
+                stream.Position = 0;
+                stream.Write(newHeader, 0, newHeader.Length);
+                stream.Flush(true);
+                stream.Position = 0;
+                total = 0;
+                while (total < current.Length)
+                {
+                    int read = stream.Read(current, total, current.Length - total);
+                    Installer.Require(read > 0, "回读封包头失败：" + Path.GetFileName(path));
+                    total += read;
+                }
+                Installer.Require(Installer.HashBytes(current) == expectedAfterSha, "写入后封包头校验失败：" + Path.GetFileName(path));
+            }
+            catch
+            {
+                // A half-written header must not stay behind; put back the bytes verified above.
+                try
+                {
+                    stream.Position = 0;
+                    stream.Write(before, 0, before.Length);
+                    stream.Flush(true);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
+        }
+    }
+}

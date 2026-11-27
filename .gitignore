@@ -1,0 +1,5 @@
+__pycache__/
+*.exe
+*.zip
+*.ico
+.mahoyochs-build-*/
