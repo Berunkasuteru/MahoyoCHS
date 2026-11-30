@@ -18,6 +18,6 @@
 | 修图 | Sasaki546、Rider、都谷捻柏 |
 | 测试 | Handing、萧夜、凉宫织、风朝北吹、林語道幽、都谷捻柏 |
 
-感谢kurikomoe和[WoH_CHS](https://github.com/kurikomoe/WoH_CHS)项目的移植与技术资料，以及loicfrance、nike4613、Waku_Waku、Hintay和匿名MZX格式研究者的贡献。
+感谢kurikomoe和[WoH_CHS](https://github.com/kurikomoe/WoH_CHS)项目的移植与技术资料，以及loicfrance、nike4613、Waku_Waku、Hintay和匿名MZX格式研究者的贡献。特别感谢**乳酸菌爱好家**协助测试并发现书库目录半角字形显示问题。
 
 程序图标来自TYPE-MOON原PC版。思源宋体（Source Han Serif）SIL OFL 1.1许可全文见压缩包内`README.md`。
