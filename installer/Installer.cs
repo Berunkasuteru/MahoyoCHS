@@ -218,11 +218,88 @@ internal static class SteamLibrary
     }
 }
 
+internal enum StatusTone
+{
+    Neutral,
+    Info,
+    Success,
+    Error
+}
+
+internal sealed class InstallStatus
+{
+    internal readonly string Summary;
+    internal readonly StatusTone Tone;
+    internal readonly bool? JapaneseVisuals;
+
+    internal InstallStatus(string summary, StatusTone tone, bool? japaneseVisuals)
+    {
+        Summary = summary;
+        Tone = tone;
+        JapaneseVisuals = japaneseVisuals;
+    }
+}
+
 internal static class Installer
 {
     private static readonly string[] Archives = { "data00100.hfa", "data00200.hfa" };
     private const string Ctd = "script_text_zc.ctd";
     private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性。";
+
+    internal static InstallStatus InspectStatus(string path)
+    {
+        if (String.IsNullOrWhiteSpace(path))
+            return new InstallStatus("请先选择Steam游戏目录。", StatusTone.Neutral, null);
+        DirectoryInfo game;
+        try { game = SteamLibrary.Verify(path); }
+        catch (Exception error) { return new InstallStatus(error.Message, StatusTone.Error, null); }
+
+        VisualState visualState = VisualRedirects.Inspect(game.FullName);
+        bool legacyPresent = false;
+        bool legacyNeedsVerify = false;
+        try { legacyPresent = LegacyMigration.Inspect(game.FullName) != null; }
+        catch (InvalidDataException) { legacyPresent = true; legacyNeedsVerify = true; }
+
+        using (var bundle = new Bundle())
+        {
+            Dictionary<string, string> original = bundle.Manifest.original_sha256;
+            Dictionary<string, Dictionary<string, string>> installed = bundle.Manifest.installed_sha256;
+            var current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in Archives)
+            {
+                string file = Path.Combine(game.FullName, name);
+                if (!File.Exists(file))
+                    return new InstallStatus("缺少游戏封包：" + name, StatusTone.Error, null);
+                current[name] = HashFile(file);
+            }
+            bool clean = Archives.All(name => current[name] == original[name]);
+            bool isRedraw = Archives.All(name => current[name] == installed["redraw"][name]);
+            bool isOrigWidth = Archives.All(name => current[name] == installed["original"][name]);
+            bool isInstalled = isRedraw || isOrigWidth;
+            string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+            bool hasBackup = HasVerifiedBackups(backup, original);
+
+            if (isInstalled && !legacyPresent)
+            {
+                string visualNote = visualState == VisualState.Japanese ? "日文OP/Logo已开启"
+                                  : (visualState == VisualState.Original ? "简体中文OP/Logo"
+                                  : (visualState == VisualState.Partial ? "OP/Logo部分开启" : "OP/Logo状态自定义"));
+                bool? synced = visualState == VisualState.Japanese ? (bool?)true
+                             : (visualState == VisualState.Original ? (bool?)false : null);
+                return new InstallStatus("已安装本版（" + visualNote + "）", StatusTone.Success, synced);
+            }
+            if (legacyNeedsVerify)
+                return new InstallStatus("检测到旧版澄空移植，请先在Steam验证完整性", StatusTone.Error, null);
+            if (legacyPresent && (clean || isInstalled || hasBackup))
+                return new InstallStatus("检测到旧版澄空移植，点「安装」可自动迁移", StatusTone.Info, null);
+            if (clean)
+                return new InstallStatus("未安装（Steam 1.1 原版就绪）", StatusTone.Neutral, null);
+            if (hasBackup)
+                return new InstallStatus("检测到其他版本补丁（已有原版备份，点「安装」可直接升级）", StatusTone.Info,
+                    visualState == VisualState.Japanese ? (bool?)true : (visualState == VisualState.Original ? (bool?)false : null));
+            return new InstallStatus("游戏封包与原版不符（无可用备份，请先在Steam验证完整性）", StatusTone.Error, null);
+        }
+    }
 
     internal static void Run(string path, bool install, bool redraw, bool japaneseVisuals, Action<string> log, Func<string, bool> confirmLegacy)
     {
@@ -264,16 +341,19 @@ internal static class Installer
 
             string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
             Dictionary<string, string> after = install ? installed[redraw ? "redraw" : "original"] : original;
+            bool rebuildFromBackup = false;
             if (install)
             {
                 bool alreadyInstalled = Archives.All(name => before[name] == after[name]);
-                Require(clean || alreadyInstalled, "游戏封包与原版不符。如果是本安装器的另一种选项装的，请先卸载再安装；如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
+                rebuildFromBackup = !clean && !alreadyInstalled && HasVerifiedBackups(backup, original);
+                Require(clean || alreadyInstalled || rebuildFromBackup,
+                    "游戏封包与原版不符。如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
                 if (migration != null)
                 {
                     Require(confirmLegacy != null, "检测到可迁移的旧版澄空Steam移植。请在图形界面确认，或使用--migrate-legacy。");
                     Require(confirmLegacy(migration.Preview()), "已取消迁移。");
                 }
-                if (alreadyInstalled) VerifyBackups(backup, original);
+                if (alreadyInstalled || rebuildFromBackup) VerifyBackups(backup, original);
                 if (alreadyInstalled && migration == null)
                 {
                     if (visuals.HasChanges)
@@ -294,15 +374,20 @@ internal static class Installer
                     SaveBackups(game.FullName, backup, original);
                     log("原版封包已备份到：" + backup);
                 }
+                else if (rebuildFromBackup)
+                {
+                    log("检测到已通过校验的原版封包备份，将基于原版备份直接更新。");
+                }
             }
             else
             {
-                foreach (string name in Archives)
-                    Require(before[name] == original[name] || before[name] == installed["original"][name] ||
-                            before[name] == installed["redraw"][name],
-                            "当前封包SHA-256无法识别，文件为：" + name + "。" + SteamRepair);
+                bool recognized = Archives.All(name =>
+                    before[name] == original[name] ||
+                    before[name] == installed["original"][name] ||
+                    before[name] == installed["redraw"][name]);
                 VerifyBackups(backup, original);
-                log("正在准备还原原版封包。");
+                log(recognized ? "正在准备还原原版封包。"
+                               : "当前封包与本版清单不同，但已找到通过校验的原版备份，将直接还原为Steam原版。");
             }
 
             string stage = Path.Combine(game.Parent.FullName, ".mahoyochs-" + Guid.NewGuid().ToString("N"));
@@ -317,7 +402,8 @@ internal static class Installer
                     if (install)
                     {
                         log("正在重建" + name);
-                        StageArchive(Path.Combine(game.FullName, name), target, bundle, name, redraw, original[name]);
+                        string source = rebuildFromBackup ? Path.Combine(backup, name) : Path.Combine(game.FullName, name);
+                        StageArchive(source, target, bundle, name, redraw, original[name]);
                     }
                     else CopyArchive(Path.Combine(backup, name), target);
                     Require(HashFile(target) == after[name], "新封包的SHA-256与清单不符，文件为：" + name);
@@ -371,6 +457,25 @@ internal static class Installer
             foreach (Process process in processes) process.Dispose();
             Require(processes.Length == 0, "请先关闭游戏。");
         }
+    }
+
+    private static bool HasVerifiedBackups(string directory, Dictionary<string, string> original)
+    {
+        try
+        {
+            if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                return false;
+            foreach (string name in Archives)
+            {
+                string path = Path.Combine(directory, name);
+                if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    return false;
+                if (HashFile(path) != original[name]) return false;
+            }
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private static void VerifyBackups(string directory, Dictionary<string, string> original)
@@ -569,6 +674,14 @@ internal static class Installer
     }
 }
 
+internal enum VisualState
+{
+    Original,
+    Japanese,
+    Partial,
+    Modified
+}
+
 internal sealed class VisualRedirects
 {
     private sealed class EntryPatch
@@ -669,6 +782,30 @@ internal sealed class VisualRedirects
     }
 
     internal bool HasChanges { get { return changes.Count != 0; } }
+
+    internal static VisualState Inspect(string game)
+    {
+        int japanese = 0;
+        int original = 0;
+        foreach (ArchiveSpec spec in Specs)
+        {
+            string file = Path.Combine(game, spec.FileName);
+            if (!File.Exists(file)) return VisualState.Modified;
+            try
+            {
+                byte[] header = ReadHeader(file, spec.HeaderLength);
+                string sha = header == null ? null : Installer.HashBytes(header);
+                if (sha == spec.RedirectedHeaderSha256) japanese++;
+                else if (sha == spec.OriginalHeaderSha256) original++;
+                else return VisualState.Modified;
+            }
+            catch (IOException) { return VisualState.Modified; }
+            catch (UnauthorizedAccessException) { return VisualState.Modified; }
+        }
+        if (japanese == Specs.Length) return VisualState.Japanese;
+        if (original == Specs.Length) return VisualState.Original;
+        return VisualState.Partial;
+    }
 
     internal static VisualRedirects Prepare(string game, bool redirectToJapanese)
     {

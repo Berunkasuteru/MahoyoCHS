@@ -4,7 +4,7 @@
 
 **[下载最新版本](https://github.com/Berunkasuteru/MahoyoCHS/releases/latest)** · [问题反馈](https://github.com/Berunkasuteru/MahoyoCHS/issues)
 
-本版重新翻译了原PC汉化中漏译的段落，修正了多处影响理解的硬伤、注音与细节瑕疵，并支持在安装器中可选还原日文原版OP与标题Logo（魔法使いの夜）。解压后运行`MahoyoCHS.exe`即可安装或卸载；若此前装过替换启动器的旧版补丁，请先在Steam中验证游戏文件完整性。
+本版以Steam日文为准，补全了原PC汉化中漏译及版本差异段落，修正了多处影响理解的硬伤、外文拼写、注音与细节瑕疵，并支持在安装器中可选还原日文原版OP与标题Logo（魔法使いの夜）。解压后运行`MahoyoCHS.exe`即可安装或卸载；若此前装过替换启动器的旧版补丁，请先在Steam中验证游戏文件完整性。
 
 ## 署名与致谢
 

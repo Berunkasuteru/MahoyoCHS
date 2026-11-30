@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -133,6 +134,8 @@ internal sealed class InstallerWindow : Form
     private readonly GitHubButton github;
     private readonly FlatButton uninstall;
     private readonly FlatButton install;
+    private readonly Timer inspectTimer = new Timer { Interval = 350 };
+    private int inspectGeneration;
     private bool busy;
 
     internal InstallerWindow(string selected)
@@ -280,7 +283,9 @@ internal sealed class InstallerWindow : Form
             catch (Exception error) { WriteDetail("请点击「浏览」选择游戏目录。" + error.Message); }
         }
 
-        Shown += delegate { install.Focus(); };
+        Shown += delegate { install.Focus(); TriggerStatusRefresh(); };
+        path.TextChanged += delegate { ScheduleStatusRefresh(); };
+        inspectTimer.Tick += delegate { inspectTimer.Stop(); TriggerStatusRefresh(); };
         browse.Click += delegate { Browse(); };
         github.Click += delegate { OpenProjectPage(); };
         install.Click += async delegate { await Apply(true); };
@@ -323,6 +328,7 @@ internal sealed class InstallerWindow : Form
         base.Dispose(disposing);
         if (disposing)
         {
+            inspectTimer.Dispose();
             tips.Dispose();
             uiFont.Dispose();
             titleFont.Dispose();
@@ -344,11 +350,65 @@ internal sealed class InstallerWindow : Form
 
     private void Browse()
     {
+        string picked;
+        bool handled = ModernFolderPicker.TryPick(Handle, path.Text, "选择《魔法使之夜》Steam游戏目录", out picked);
+        if (handled)
+        {
+            if (picked != null)
+            {
+                path.Text = picked;
+                inspectTimer.Stop();
+                TriggerStatusRefresh();
+            }
+            return;
+        }
         using (var dialog = new FolderBrowserDialog { Description = "请选择steamapps\\common下的游戏目录。", ShowNewFolderButton = false })
         {
             if (Directory.Exists(path.Text)) dialog.SelectedPath = path.Text;
-            if (dialog.ShowDialog(this) == DialogResult.OK) path.Text = dialog.SelectedPath;
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                path.Text = dialog.SelectedPath;
+                inspectTimer.Stop();
+                TriggerStatusRefresh();
+            }
         }
+    }
+
+    private void ScheduleStatusRefresh()
+    {
+        if (busy) return;
+        inspectTimer.Stop();
+        inspectTimer.Start();
+    }
+
+    private async void TriggerStatusRefresh()
+    {
+        if (busy || IsDisposed) return;
+        string target = path.Text;
+        int gen = ++inspectGeneration;
+        if (String.IsNullOrWhiteSpace(target))
+        {
+            status.ForeColor = TextSecondary;
+            status.Text = "请选择Steam游戏目录";
+            return;
+        }
+        status.ForeColor = TextMuted;
+        status.Text = "正在检测目录状态…";
+        InstallStatus info;
+        try
+        {
+            info = await Task.Run(() => Installer.InspectStatus(target));
+        }
+        catch (Exception error)
+        {
+            info = new InstallStatus("状态检测失败：" + error.Message, StatusTone.Error, null);
+        }
+        if (busy || IsDisposed || gen != inspectGeneration) return;
+        status.ForeColor = info.Tone == StatusTone.Success ? StatusSuccess
+                         : (info.Tone == StatusTone.Info ? AccentBlue
+                         : (info.Tone == StatusTone.Error ? StatusError : TextSecondary));
+        status.Text = info.Summary;
+        if (info.JapaneseVisuals.HasValue) japaneseVisuals.Checked = info.JapaneseVisuals.Value;
     }
 
     private void WriteDetail(string message)
@@ -370,6 +430,8 @@ internal sealed class InstallerWindow : Form
             return;
         }
         busy = true;
+        inspectTimer.Stop();
+        inspectGeneration++;
         bool useJapaneseVisuals = installing && japaneseVisuals.Checked;
         install.Enabled = uninstall.Enabled = browse.Enabled = path.Enabled = japaneseVisuals.Enabled = false;
         details.Clear();
@@ -626,6 +688,95 @@ internal sealed class InstallerWindow : Form
             p.AddBezier(16f, 8f, 16f, 3.58f, 12.42f, 0f, 8f, 0f);
             p.CloseFigure();
             return p;
+        }
+    }
+
+    private static class ModernFolderPicker
+    {
+        private const uint FosNoChangeDir = 0x00000008u;
+        private const uint FosPickFolders = 0x00000020u;
+        private const uint FosForceFileSystem = 0x00000040u;
+        private const uint FosPathMustExist = 0x00000800u;
+        private const uint SigdnFileSysPath = 0x80058000u;
+        private const int HrCancelled = unchecked((int)0x800704C7);
+
+        internal static bool TryPick(IntPtr owner, string initialPath, string title, out string selected)
+        {
+            selected = null;
+            IFileOpenDialog dialog = null;
+            IShellItem initialItem = null;
+            IShellItem resultItem = null;
+            try
+            {
+                dialog = (IFileOpenDialog)new FileOpenDialogClass();
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir);
+                if (!String.IsNullOrEmpty(title)) dialog.SetTitle(title);
+                if (!String.IsNullOrWhiteSpace(initialPath) && Directory.Exists(initialPath))
+                {
+                    Guid iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+                    try
+                    {
+                        SHCreateItemFromParsingName(initialPath, IntPtr.Zero, ref iidShellItem, out initialItem);
+                        if (initialItem != null) dialog.SetFolder(initialItem);
+                    }
+                    catch (COMException) { }
+                }
+                int hr = dialog.Show(owner);
+                if (hr == HrCancelled) return true;
+                if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+                dialog.GetResult(out resultItem);
+                if (resultItem != null) resultItem.GetDisplayName(SigdnFileSysPath, out selected);
+                return true;
+            }
+            catch (COMException) { return false; }
+            catch (ExternalException) { return false; }
+            finally
+            {
+                if (resultItem != null) Marshal.ReleaseComObject(resultItem);
+                if (initialItem != null) Marshal.ReleaseComObject(initialItem);
+                if (dialog != null) Marshal.ReleaseComObject(dialog);
+            }
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        private static extern void SHCreateItemFromParsingName(
+            [In] string pszPath, [In] IntPtr pbc, [In] ref Guid riid,
+            [Out, MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+        [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+        private class FileOpenDialogClass { }
+
+        [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IFileOpenDialog
+        {
+            [PreserveSig] int Show([In] IntPtr parent);
+            void SetFileTypes([In] uint cFileTypes, [In] IntPtr rgFilterSpec);
+            void SetFileTypeIndex([In] uint iFileType);
+            void GetFileTypeIndex(out uint piFileType);
+            void Advise([In] IntPtr pfde, out uint pdwCookie);
+            void Unadvise([In] uint dwCookie);
+            void SetOptions([In] uint fos);
+            void GetOptions(out uint pfos);
+            void SetDefaultFolder([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi);
+            void SetFolder([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi);
+            void GetFolder([Out, MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+            void GetCurrentSelection([Out, MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+            void SetFileName([In, MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetFileName([Out, MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+            void SetTitle([In, MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+            void SetOkButtonLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszText);
+            void SetFileNameLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+            void GetResult([Out, MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+        }
+
+        [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItem
+        {
+            void BindToHandler([In] IntPtr pbc, [In] ref Guid bhid, [In] ref Guid riid, out IntPtr ppv);
+            void GetParent([Out, MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+            void GetDisplayName([In] uint sigdnName, [Out, MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
         }
     }
 }
