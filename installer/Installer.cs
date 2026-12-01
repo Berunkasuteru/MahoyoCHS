@@ -231,12 +231,14 @@ internal sealed class InstallStatus
     internal readonly string Summary;
     internal readonly StatusTone Tone;
     internal readonly bool? JapaneseVisuals;
+    internal readonly string Detail;
 
-    internal InstallStatus(string summary, StatusTone tone, bool? japaneseVisuals)
+    internal InstallStatus(string summary, StatusTone tone, bool? japaneseVisuals, string detail = null)
     {
         Summary = summary;
         Tone = tone;
         JapaneseVisuals = japaneseVisuals;
+        Detail = detail;
     }
 }
 
@@ -245,6 +247,53 @@ internal static class Installer
     private static readonly string[] Archives = { "data00100.hfa", "data00200.hfa" };
     private const string Ctd = "script_text_zc.ctd";
     private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性。";
+    private const int MaxDirectoryPathLength = 247;
+    private const int MaxFilePathLength = 259;
+
+    private static string CheckDerivedPaths(DirectoryInfo game, LegacyMigration migration, bool includeBackupTemp)
+    {
+        string sampleGuid = new string('0', 32);
+        string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+        string stage = Path.Combine(game.Parent.FullName, ".mahoyochs-" + sampleGuid);
+
+        var checks = new List<Tuple<string, int, string>>();
+        checks.Add(Tuple.Create(backup, MaxDirectoryPathLength, "原版备份目录"));
+        checks.Add(Tuple.Create(stage, MaxDirectoryPathLength, "临时暂存目录"));
+        foreach (string name in Archives)
+        {
+            string backupFile = Path.Combine(backup, name);
+            checks.Add(Tuple.Create(backupFile, MaxFilePathLength, "原版备份文件"));
+            if (includeBackupTemp)
+                checks.Add(Tuple.Create(backupFile + "." + sampleGuid + ".tmp", MaxFilePathLength, "原版备份临时文件"));
+            checks.Add(Tuple.Create(Path.Combine(stage, name + ".rollback"), MaxFilePathLength, "暂存回滚文件"));
+        }
+        if (migration != null)
+        {
+            foreach (string target in migration.SampleBackupPaths(backup))
+            {
+                bool isDir = target.EndsWith(sampleGuid, StringComparison.Ordinal);
+                checks.Add(Tuple.Create(target, isDir ? MaxDirectoryPathLength : MaxFilePathLength,
+                    isDir ? "旧补丁迁移目录" : "旧补丁迁移备份文件"));
+            }
+        }
+
+        Tuple<string, int, string> worst = null;
+        int worstOver = 0;
+        foreach (var item in checks)
+        {
+            int over = item.Item1.Length - item.Item2;
+            if (over > worstOver)
+            {
+                worstOver = over;
+                worst = item;
+            }
+        }
+        if (worst == null) return null;
+        return "游戏目录路径过长，安装时生成的" + worst.Item3 + "路径长度将达到 " + worst.Item1.Length +
+               " 字符，超出 Windows " + (worst.Item2 + 1) + " 字符上限（超出 " + worstOver + " 字符）。" +
+               Environment.NewLine + "超长路径示例：" + worst.Item1 +
+               Environment.NewLine + "请将游戏移至较短的 Steam 库路径后再安装。";
+    }
 
     internal static InstallStatus InspectStatus(string path)
     {
@@ -252,12 +301,24 @@ internal static class Installer
             return new InstallStatus("请先选择Steam游戏目录。", StatusTone.Neutral, null);
         DirectoryInfo game;
         try { game = SteamLibrary.Verify(path); }
-        catch (Exception error) { return new InstallStatus(error.Message, StatusTone.Error, null); }
+        catch (PathTooLongException error)
+        {
+            return new InstallStatus("游戏目录路径过长（详见下方说明）", StatusTone.Error, null, error.Message);
+        }
+        catch (Exception error)
+        {
+            return new InstallStatus(error.Message, StatusTone.Error, null);
+        }
 
         VisualState visualState = VisualRedirects.Inspect(game.FullName);
         bool legacyPresent = false;
         bool legacyNeedsVerify = false;
-        try { legacyPresent = LegacyMigration.Inspect(game.FullName) != null; }
+        LegacyMigration migration = null;
+        try
+        {
+            migration = LegacyMigration.Inspect(game.FullName);
+            legacyPresent = migration != null;
+        }
         catch (InvalidDataException) { legacyPresent = true; legacyNeedsVerify = true; }
 
         using (var bundle = new Bundle())
@@ -278,6 +339,9 @@ internal static class Installer
             bool isInstalled = isRedraw || isOrigWidth;
             string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
             bool hasBackup = HasVerifiedBackups(backup, original);
+            string pathError = CheckDerivedPaths(game, migration, !hasBackup);
+            if (pathError != null)
+                return new InstallStatus("游戏目录路径过长，无法创建备份或暂存文件（详见下方说明）", StatusTone.Error, null, pathError);
 
             if (isInstalled && !legacyPresent)
             {
@@ -348,6 +412,8 @@ internal static class Installer
                 rebuildFromBackup = !clean && !alreadyInstalled && HasVerifiedBackups(backup, original);
                 Require(clean || alreadyInstalled || rebuildFromBackup,
                     "游戏封包与原版不符。如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
+                string pathError = CheckDerivedPaths(game, migration, clean);
+                if (pathError != null) throw new PathTooLongException(pathError);
                 if (migration != null)
                 {
                     Require(confirmLegacy != null, "检测到可迁移的旧版澄空Steam移植。请在图形界面确认，或使用--migrate-legacy。");
@@ -381,6 +447,8 @@ internal static class Installer
             }
             else
             {
+                string pathError = CheckDerivedPaths(game, null, false);
+                if (pathError != null) throw new PathTooLongException(pathError);
                 bool recognized = Archives.All(name =>
                     before[name] == original[name] ||
                     before[name] == installed["original"][name] ||
@@ -707,17 +775,19 @@ internal sealed class VisualRedirects
     private sealed class ArchiveSpec
     {
         internal readonly string FileName;
-        internal readonly string Label;
+        internal readonly string JapaneseLabel;
+        internal readonly string OriginalLabel;
         internal readonly int HeaderLength;
         internal readonly string OriginalHeaderSha256;
         internal readonly string RedirectedHeaderSha256;
         internal readonly EntryPatch[] Patches;
 
-        internal ArchiveSpec(string fileName, string label, int headerLength, string originalHeaderSha256,
-            string redirectedHeaderSha256, EntryPatch[] patches)
+        internal ArchiveSpec(string fileName, string japaneseLabel, string originalLabel, int headerLength,
+            string originalHeaderSha256, string redirectedHeaderSha256, EntryPatch[] patches)
         {
             FileName = fileName;
-            Label = label;
+            JapaneseLabel = japaneseLabel;
+            OriginalLabel = originalLabel;
             HeaderLength = headerLength;
             OriginalHeaderSha256 = originalHeaderSha256;
             RedirectedHeaderSha256 = redirectedHeaderSha256;
@@ -752,6 +822,7 @@ internal sealed class VisualRedirects
         new ArchiveSpec(
             "data00000.hfa",
             "日文原版标题Logo",
+            "简体中文标题Logo",
             140048,
             "e325724707d050536fbf1850eaea040ec16626f42e718e0e2afe72b442ced02c",
             "48f3d1287b0c372aff73b8cbae99e49a575d2a1e9df61f12c03739043c103c7e",
@@ -763,6 +834,7 @@ internal sealed class VisualRedirects
         new ArchiveSpec(
             "data02900.hfa",
             "日文原版OP",
+            "简体中文OP",
             528,
             "52ea234c29b4315cf6f389e16f95a9a31681900ae5a1d17d2e8160c448ca8ac8",
             "8b7b687a9d2c4207f27025581573dca624d04b8e7cc9553995113f50c352ccf3",
@@ -816,7 +888,7 @@ internal sealed class VisualRedirects
             if (!File.Exists(file))
             {
                 if (!redirectToJapanese) continue;
-                throw new InvalidDataException("找不到游戏封包" + spec.FileName + "，无法切换" + spec.Label + "。");
+                throw new InvalidDataException("找不到游戏封包" + spec.FileName + "，无法切换" + spec.JapaneseLabel + "。");
             }
             byte[] header = ReadHeader(file, spec.HeaderLength);
             string currentSha = header == null ? null : Installer.HashBytes(header);
@@ -825,7 +897,7 @@ internal sealed class VisualRedirects
             if (redirectToJapanese)
             {
                 if (isRedirected) continue;
-                Installer.Require(isOriginal, spec.FileName + "索引头与Steam 1.1原版不符（可能被其他Mod改过），无法切换" + spec.Label + "。本次未修改任何文件；可取消勾选该选项后重试，或在Steam中验证游戏文件的完整性。");
+                Installer.Require(isOriginal, spec.FileName + "索引头与Steam 1.1原版不符（可能被其他Mod改过），无法切换" + spec.JapaneseLabel + "。本次未修改任何文件；可取消勾选该选项后重试，或在Steam中验证游戏文件的完整性。");
                 Installer.Require((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0, "暂不处理链接文件：" + spec.FileName);
                 byte[] next = BuildHeader(header, spec, true);
                 Installer.Require(Installer.HashBytes(next) == spec.RedirectedHeaderSha256, spec.FileName + "索引头构建校验失败。");
@@ -854,7 +926,9 @@ internal sealed class VisualRedirects
             {
                 WriteHeader(change.Path, change.BeforeSha256, change.AfterHeader, change.AfterSha256);
                 applied.Add(change);
-                log((redirectToJapanese ? "已切换为" : "已恢复原版：") + change.Spec.Label + "（" + change.Spec.FileName + "）");
+                log((redirectToJapanese ? "已切换为" + change.Spec.JapaneseLabel
+                                        : "已恢复原版：" + change.Spec.OriginalLabel) +
+                    "（" + change.Spec.FileName + "）");
             }
         }
         catch (Exception failure)

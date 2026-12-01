@@ -106,6 +106,8 @@ internal sealed class InstallerWindow : Form
     private readonly Font smallFont;
     private readonly ToolTip tips = new ToolTip();
 
+    private const string DefaultDetailsText = "请先关闭游戏。安装完成后，从Steam启动游戏并选择简体中文。";
+
     private readonly BorderedBox pathBox;
     private readonly TextBox path = new TextBox { BorderStyle = BorderStyle.None, AccessibleName = "Steam游戏目录" };
     private readonly FlatButton browse;
@@ -116,7 +118,7 @@ internal sealed class InstallerWindow : Form
         AutoSize = true,
         Cursor = Cursors.Hand
     };
-    private readonly Label status = new Label { Text = "准备就绪", AutoSize = true };
+    private readonly Label status = new Label { Text = "准备就绪", AutoSize = false, AutoEllipsis = true };
     private readonly ProgressBar progress = new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 28, Visible = false };
     private readonly BorderedBox detailsBox;
     private readonly RichTextBox details = new RichTextBox
@@ -129,7 +131,7 @@ internal sealed class InstallerWindow : Form
         ScrollBars = RichTextBoxScrollBars.Vertical,
         AccessibleName = "操作详情",
         DetectUrls = false,
-        Text = "请先关闭游戏。安装完成后，从Steam启动游戏并选择简体中文。"
+        Text = DefaultDetailsText
     };
     private readonly GitHubButton github;
     private readonly FlatButton uninstall;
@@ -137,6 +139,7 @@ internal sealed class InstallerWindow : Form
     private readonly Timer inspectTimer = new Timer { Interval = 350 };
     private int inspectGeneration;
     private bool busy;
+    private bool hasOperationLog;
 
     internal InstallerWindow(string selected)
     {
@@ -218,9 +221,12 @@ internal sealed class InstallerWindow : Form
         tips.SetToolTip(japaneseVisuals, "将简体中文模式下的片头动画（OP）与标题画面大字切换为日文原版；取消勾选并重新点击「安装」可随时换回简体中文。");
 
         int statusY = S(126);
+        int statusHeight = TextRenderer.MeasureText("状态", uiFont).Height + S(2);
         status.Font = uiFont;
         status.ForeColor = TextSecondary;
         status.Location = new Point(pad, statusY);
+        status.Size = new Size(contentWidth, statusHeight);
+        status.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
         int progressWidth = S(150);
         progress.Size = new Size(progressWidth, S(10));
@@ -284,7 +290,8 @@ internal sealed class InstallerWindow : Form
         }
 
         Shown += delegate { install.Focus(); TriggerStatusRefresh(); };
-        path.TextChanged += delegate { ScheduleStatusRefresh(); };
+        path.TextChanged += delegate { hasOperationLog = false; ScheduleStatusRefresh(); };
+        Resize += delegate { UpdateStatusWidth(); };
         inspectTimer.Tick += delegate { inspectTimer.Stop(); TriggerStatusRefresh(); };
         browse.Click += delegate { Browse(); };
         github.Click += delegate { OpenProjectPage(); };
@@ -381,6 +388,34 @@ internal sealed class InstallerWindow : Form
         inspectTimer.Start();
     }
 
+    private void UpdateStatusWidth()
+    {
+        int pad = S(18);
+        int available = ClientSize.Width - pad * 2;
+        if (progress.Visible) available -= progress.Width + S(8);
+        status.Width = Math.Max(S(120), available);
+    }
+
+    private void SetStatus(string text, Color color, string detail = null)
+    {
+        status.ForeColor = color;
+        status.Text = text;
+        tips.SetToolTip(status, detail ?? text);
+        if (!busy)
+        {
+            if (detail != null)
+            {
+                details.ForeColor = color == StatusError ? StatusError : TextSecondary;
+                details.Text = detail;
+            }
+            else if (!hasOperationLog)
+            {
+                details.ForeColor = TextSecondary;
+                details.Text = DefaultDetailsText;
+            }
+        }
+    }
+
     private async void TriggerStatusRefresh()
     {
         if (busy || IsDisposed) return;
@@ -388,12 +423,10 @@ internal sealed class InstallerWindow : Form
         int gen = ++inspectGeneration;
         if (String.IsNullOrWhiteSpace(target))
         {
-            status.ForeColor = TextSecondary;
-            status.Text = "请选择Steam游戏目录";
+            SetStatus("请选择Steam游戏目录", TextSecondary);
             return;
         }
-        status.ForeColor = TextMuted;
-        status.Text = "正在检测目录状态…";
+        SetStatus("正在检测目录状态…", TextMuted);
         InstallStatus info;
         try
         {
@@ -401,13 +434,17 @@ internal sealed class InstallerWindow : Form
         }
         catch (Exception error)
         {
-            info = new InstallStatus("状态检测失败：" + error.Message, StatusTone.Error, null);
+            string summary = error is PathTooLongException ? "游戏目录路径过长（详见下方说明）"
+                           : (error is UnauthorizedAccessException ? "无法读取游戏目录，权限不足（详见下方说明）"
+                           : (error is IOException ? "无法读取游戏封包，可能正被其他程序占用（详见下方说明）"
+                           : "状态检测失败（详见下方说明）"));
+            info = new InstallStatus(summary, StatusTone.Error, null, "状态检测失败：" + Program.FormatError(error));
         }
         if (busy || IsDisposed || gen != inspectGeneration) return;
-        status.ForeColor = info.Tone == StatusTone.Success ? StatusSuccess
-                         : (info.Tone == StatusTone.Info ? AccentBlue
-                         : (info.Tone == StatusTone.Error ? StatusError : TextSecondary));
-        status.Text = info.Summary;
+        Color tone = info.Tone == StatusTone.Success ? StatusSuccess
+                   : (info.Tone == StatusTone.Info ? AccentBlue
+                   : (info.Tone == StatusTone.Error ? StatusError : TextSecondary));
+        SetStatus(info.Summary, tone, info.Detail);
         if (info.JapaneseVisuals.HasValue) japaneseVisuals.Checked = info.JapaneseVisuals.Value;
     }
 
@@ -430,14 +467,18 @@ internal sealed class InstallerWindow : Form
             return;
         }
         busy = true;
+        hasOperationLog = true;
         inspectTimer.Stop();
         inspectGeneration++;
         bool useJapaneseVisuals = installing && japaneseVisuals.Checked;
         install.Enabled = uninstall.Enabled = browse.Enabled = path.Enabled = japaneseVisuals.Enabled = false;
+        details.ForeColor = TextSecondary;
         details.Clear();
         progress.Visible = true;
+        UpdateStatusWidth();
         status.ForeColor = AccentBlue;
         status.Text = installing ? "正在安装…" : "正在卸载…";
+        tips.SetToolTip(status, status.Text);
         var output = (IProgress<string>)new Progress<string>(WriteDetail);
         try
         {
@@ -447,16 +488,19 @@ internal sealed class InstallerWindow : Form
             await Task.Run(() => Installer.Run(game, installing, true, useJapaneseVisuals, output.Report, confirm));
             status.ForeColor = StatusSuccess;
             status.Text = installing ? "安装完成" : "卸载完成";
+            tips.SetToolTip(status, status.Text);
         }
         catch (Exception error)
         {
             status.ForeColor = StatusError;
             status.Text = "操作已停止";
+            tips.SetToolTip(status, status.Text);
             WriteDetail(Program.FormatError(error));
         }
         finally
         {
             progress.Visible = false;
+            UpdateStatusWidth();
             install.Enabled = uninstall.Enabled = browse.Enabled = path.Enabled = japaneseVisuals.Enabled = true;
             busy = false;
         }

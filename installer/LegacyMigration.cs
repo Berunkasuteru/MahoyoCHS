@@ -82,6 +82,14 @@ internal sealed class LegacyMigration
             "旧补丁迁移暂不处理链接路径：" + path);
     }
 
+    internal IEnumerable<string> SampleBackupPaths(string backup)
+    {
+        string sample = Path.Combine(backup, "WoH_CHS-" + new string('0', 32));
+        yield return sample;
+        foreach (string name in files.Keys)
+            yield return Path.Combine(sample, name);
+    }
+
     internal string Preview()
     {
         var root = files.Keys.Where(name => Path.GetDirectoryName(name).Length == 0).ToList();
