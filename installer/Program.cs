@@ -10,19 +10,19 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("MahoyoCHS v1.0")]
+[assembly: AssemblyTitle("MahoyoCHS v1.1")]
 [assembly: AssemblyProduct("MahoyoCHS")]
 [assembly: AssemblyDescription("《魔法使之夜》Windows Steam版简体中文个人精校补丁")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 
 internal static class Program
 {
     internal const string ProjectUrl = "https://github.com/Berunkasuteru/MahoyoCHS";
 
     private const string Usage =
-        "MahoyoCHS v1.0\n" +
+        "MahoyoCHS v1.1\n" +
         "  MahoyoCHS.exe [--game-dir <游戏目录>]\n" +
         "  MahoyoCHS.exe install <游戏目录> [--original-half-width] [--migrate-legacy] [--japanese-op-title]\n" +
         "  MahoyoCHS.exe uninstall <游戏目录>";
@@ -150,7 +150,7 @@ internal sealed class InstallerWindow : Form
         titleFont = CreateUiFont(9.5f, FontStyle.Bold);
         smallFont = CreateUiFont(8.5f, FontStyle.Regular);
 
-        Text = "MahoyoCHS v1.0";
+        Text = "MahoyoCHS v1.1";
         AutoScaleMode = AutoScaleMode.None;
         Font = uiFont;
         BackColor = BgWindow;
