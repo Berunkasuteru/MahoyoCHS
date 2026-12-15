@@ -1,10 +1,10 @@
 # MahoyoCHS
 
-基于澄空PC版汉化的《魔法使之夜》Windows Steam版简体中文个人精校补丁，仅供自用和朋友间非商业分享。适用Windows Steam 1.1（App ID `2052410`，Build ID `13060638`）。
+《魔法使之夜》Windows Steam版简体中文补丁，仅供自用和朋友间非商业分享。适用Windows Steam 1.1（App ID `2052410`，Build ID `13060638`）。
 
 **[下载最新版本](https://github.com/Berunkasuteru/MahoyoCHS/releases/latest)** · [问题反馈](https://github.com/Berunkasuteru/MahoyoCHS/issues)
 
-本版以Steam日文为准，补全了原PC汉化中漏译及版本差异段落，修正了多处影响理解的硬伤、外文拼写、注音与细节瑕疵，并支持在安装器中可选还原日文原版OP与标题Logo（魔法使いの夜）。解压后运行`MahoyoCHS.exe`即可安装或卸载；若此前装过替换启动器的旧版补丁，请先在Steam中验证游戏文件完整性。
+v1.2依据Steam日文重译了正文，澄空PC版译本作为参照。安装器支持可选还原日文原版OP与标题Logo（魔法使いの夜）。解压后运行`MahoyoCHS.exe`即可安装或卸载；若此前装过替换启动器的旧版补丁，请先在Steam中验证游戏文件完整性。
 
 ## 署名与致谢
 

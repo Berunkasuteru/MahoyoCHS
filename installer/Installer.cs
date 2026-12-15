@@ -249,6 +249,7 @@ internal static class Installer
     private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性。";
     private const int MaxDirectoryPathLength = 247;
     private const int MaxFilePathLength = 259;
+    private enum BackupState { Incomplete, Verified, Invalid }
 
     private static string CheckDerivedPaths(DirectoryInfo game, LegacyMigration migration, bool includeBackupTemp)
     {
@@ -338,8 +339,14 @@ internal static class Installer
             bool isOrigWidth = Archives.All(name => current[name] == installed["original"][name]);
             bool isInstalled = isRedraw || isOrigWidth;
             string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
-            bool hasBackup = HasVerifiedBackups(backup, original);
-            string pathError = CheckDerivedPaths(game, migration, !hasBackup);
+            BackupState backups = InspectBackups(backup, original);
+            bool hasBackup = backups == BackupState.Verified;
+            if (isInstalled && !hasBackup)
+                return new InstallStatus("已安装本版，原版备份缺失或校验失败", StatusTone.Error, null,
+                    "无法安全重装或卸载。" + SteamRepair);
+            if (backups == BackupState.Invalid)
+                return new InstallStatus("原版备份校验失败，无法继续", StatusTone.Error, null, backup);
+            string pathError = CheckDerivedPaths(game, migration, clean && !hasBackup);
             if (pathError != null)
                 return new InstallStatus("游戏目录路径过长，无法创建备份或暂存文件（详见下方说明）", StatusTone.Error, null, pathError);
 
@@ -409,17 +416,22 @@ internal static class Installer
             if (install)
             {
                 bool alreadyInstalled = Archives.All(name => before[name] == after[name]);
-                rebuildFromBackup = !clean && !alreadyInstalled && HasVerifiedBackups(backup, original);
+                BackupState backups = InspectBackups(backup, original);
+                Require(backups != BackupState.Invalid, "原版备份校验失败，无法继续。" + backup);
+                bool hasBackup = backups == BackupState.Verified;
+                Require(!alreadyInstalled || hasBackup, "已安装本版，原版备份缺失或校验失败。" + SteamRepair);
+                rebuildFromBackup = !clean && !alreadyInstalled && hasBackup;
                 Require(clean || alreadyInstalled || rebuildFromBackup,
                     "游戏封包与原版不符。如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
-                string pathError = CheckDerivedPaths(game, migration, clean);
+                bool needsBackup = clean && !hasBackup;
+                string pathError = CheckDerivedPaths(game, migration, needsBackup);
                 if (pathError != null) throw new PathTooLongException(pathError);
                 if (migration != null)
                 {
                     Require(confirmLegacy != null, "检测到可迁移的旧版澄空Steam移植。请在图形界面确认，或使用--migrate-legacy。");
                     Require(confirmLegacy(migration.Preview()), "已取消迁移。");
                 }
-                if (alreadyInstalled || rebuildFromBackup) VerifyBackups(backup, original);
+                if (hasBackup) VerifyBackups(backup, original);
                 if (alreadyInstalled && migration == null)
                 {
                     if (visuals.HasChanges)
@@ -434,7 +446,7 @@ internal static class Installer
                     }
                     return;
                 }
-                if (clean)
+                if (needsBackup)
                 {
                     log("正在校验并备份原版封包。");
                     SaveBackups(game.FullName, backup, original);
@@ -527,23 +539,32 @@ internal static class Installer
         }
     }
 
-    private static bool HasVerifiedBackups(string directory, Dictionary<string, string> original)
+    private static BackupState InspectBackups(string directory, Dictionary<string, string> original)
     {
         try
         {
-            if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
-                return false;
+            if (!Directory.Exists(directory))
+                return File.Exists(directory) ? BackupState.Invalid : BackupState.Incomplete;
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                return BackupState.Invalid;
+            // A clean install may fill missing files, but must never replace a bad backup.
+            bool complete = true;
             foreach (string name in Archives)
             {
                 string path = Path.Combine(directory, name);
-                if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                    return false;
-                if (HashFile(path) != original[name]) return false;
+                if (Directory.Exists(path)) return BackupState.Invalid;
+                if (!File.Exists(path))
+                {
+                    complete = false;
+                    continue;
+                }
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 || HashFile(path) != original[name])
+                    return BackupState.Invalid;
             }
-            return true;
+            return complete ? BackupState.Verified : BackupState.Incomplete;
         }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
+        catch (IOException) { return BackupState.Invalid; }
+        catch (UnauthorizedAccessException) { return BackupState.Invalid; }
     }
 
     private static void VerifyBackups(string directory, Dictionary<string, string> original)
