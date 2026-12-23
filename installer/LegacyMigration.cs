@@ -6,8 +6,11 @@ using System.Text.RegularExpressions;
 
 internal sealed class LegacyMigration
 {
-    // Verified against the supported Steam depot and the upstream release archives.
-    private const string SteamExecutableHash = "7a718cfca3fccafd9d7984e41206473a6152098d6e0f7374c52abf1581b6ad9a";
+    // Verified against the supported Steam depots and the upstream release archives.
+    private static readonly string[] SteamExecutableHashes = {
+        "7a718cfca3fccafd9d7984e41206473a6152098d6e0f7374c52abf1581b6ad9a",
+        "59ba31018c67aa022e78b6e42ab131440bed65f46e1eee645fe159d9b3694482",
+    };
     private const string FontLauncher = "双击此文件启动，否则修正不会生效.bat";
     private const string FontLauncherHash = "0cbc4be9e52bc44836bf2b1a3e9c5aef8ed4cf4b64d99056af7e5a7ace1512c0";
     private static readonly Regex FontPage = new Regex(@"^font_replace-[0-9]{1,2}\.bin$", RegexOptions.IgnoreCase);
@@ -72,7 +75,7 @@ internal sealed class LegacyMigration
     private static void VerifySteamExecutable(string game)
     {
         string path = Path.Combine(game, "WoH.exe");
-        Installer.Require(File.Exists(path) && Installer.HashFile(path) == SteamExecutableHash,
+        Installer.Require(File.Exists(path) && SteamExecutableHashes.Contains(Installer.HashFile(path)),
             "检测到旧版澄空移植，当前WoH.exe需要恢复成Steam原版。请在Steam的「属性 → 已安装文件」中验证游戏文件完整性，完成后回来点「安装」。剩余旧文件会由安装器备份。");
     }
 
@@ -95,7 +98,7 @@ internal sealed class LegacyMigration
         var root = files.Keys.Where(name => Path.GetDirectoryName(name).Length == 0).ToList();
         int fonts = files.Count - root.Count;
         if (fonts > 0) root.Add("fonts中的" + fonts + "个旧字库文件");
-        return "检测到旧版澄空Steam移植。继续后，以下文件会移到Steam库的.mahoyochs-backups目录，然后安装MahoyoCHS。\n\n" +
+        return "检测到旧版澄空Steam移植。继续后，以下文件会移到游戏目录旁的.mahoyochs-backups目录，然后安装MahoyoCHS。\n\n" +
                String.Join("\n", root) + "\n\n请确认这些是要迁移的旧补丁文件。";
     }
 

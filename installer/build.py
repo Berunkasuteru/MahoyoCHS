@@ -37,7 +37,8 @@ def embed(source, resource, stamp):
     with ZipFile(source) as release, ZipFile(resource, "x", ZIP_DEFLATED) as output:
         manifest_bytes = release.read(PREFIX + "manifest.json")
         manifest = json.loads(manifest_bytes)
-        if (manifest["app_id"], manifest["build_id"]) != ("2052410", "13060638"):
+        builds = [build["build_id"] for build in manifest["builds"]]
+        if manifest["app_id"] != "2052410" or builds != ["13060638", "27223256"]:
             raise ValueError("The release ZIP has an unsupported Steam version.")
 
         font_pages = {f"FONT_zc_{n:03}.mzx" for n in range(35)}

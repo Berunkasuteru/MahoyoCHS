@@ -10,19 +10,19 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("MahoyoCHS v1.2")]
+[assembly: AssemblyTitle("MahoyoCHS v1.2.1")]
 [assembly: AssemblyProduct("MahoyoCHS")]
 [assembly: AssemblyDescription("《魔法使之夜》Windows Steam版简体中文重译补丁")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
-[assembly: AssemblyInformationalVersion("1.2.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyInformationalVersion("1.2.1")]
 
 internal static class Program
 {
     internal const string ProjectUrl = "https://github.com/Berunkasuteru/MahoyoCHS";
 
     private const string Usage =
-        "MahoyoCHS v1.2\n" +
+        "MahoyoCHS v1.2.1\n" +
         "  MahoyoCHS.exe [--game-dir <游戏目录>]\n" +
         "  MahoyoCHS.exe install <游戏目录> [--original-half-width] [--migrate-legacy] [--japanese-op-title]\n" +
         "  MahoyoCHS.exe uninstall <游戏目录>\n" +
@@ -107,10 +107,10 @@ internal sealed class InstallerWindow : Form
     private readonly Font smallFont;
     private readonly ToolTip tips = new ToolTip();
 
-    private const string DefaultDetailsText = "请先关闭游戏。安装完成后，从Steam启动游戏并选择简体中文。";
+    private const string DefaultDetailsText = "请先关闭游戏。安装完成后，启动游戏并选择简体中文。";
 
     private readonly BorderedBox pathBox;
-    private readonly TextBox path = new TextBox { BorderStyle = BorderStyle.None, AccessibleName = "Steam游戏目录" };
+    private readonly TextBox path = new TextBox { BorderStyle = BorderStyle.None, AccessibleName = "游戏目录" };
     private readonly FlatButton browse;
     private readonly CheckBox japaneseVisuals = new CheckBox
     {
@@ -151,7 +151,7 @@ internal sealed class InstallerWindow : Form
         titleFont = CreateUiFont(9.5f, FontStyle.Bold);
         smallFont = CreateUiFont(8.5f, FontStyle.Regular);
 
-        Text = "MahoyoCHS v1.2";
+        Text = "MahoyoCHS v1.2.1";
         AutoScaleMode = AutoScaleMode.None;
         Font = uiFont;
         BackColor = BgWindow;
@@ -175,7 +175,7 @@ internal sealed class InstallerWindow : Form
 
         var header = new Label
         {
-            Text = "《魔法使之夜》Steam游戏目录",
+            Text = "《魔法使之夜》游戏目录",
             Font = titleFont,
             ForeColor = TextPrimary,
             AutoSize = true,
@@ -183,7 +183,7 @@ internal sealed class InstallerWindow : Form
         };
         var buildTag = new Label
         {
-            Text = "Steam 1.1 · Build 13060638",
+            Text = "支持 Steam 版 1.1 / 1.2",
             Font = smallFont,
             ForeColor = TextMuted,
             AutoSize = true,
@@ -359,7 +359,7 @@ internal sealed class InstallerWindow : Form
     private void Browse()
     {
         string picked;
-        bool handled = ModernFolderPicker.TryPick(Handle, path.Text, "选择《魔法使之夜》Steam游戏目录", out picked);
+        bool handled = ModernFolderPicker.TryPick(Handle, path.Text, "选择《魔法使之夜》游戏目录", out picked);
         if (handled)
         {
             if (picked != null)
@@ -370,7 +370,7 @@ internal sealed class InstallerWindow : Form
             }
             return;
         }
-        using (var dialog = new FolderBrowserDialog { Description = "请选择steamapps\\common下的游戏目录。", ShowNewFolderButton = false })
+        using (var dialog = new FolderBrowserDialog { Description = "请选择WoH.exe所在的游戏目录。", ShowNewFolderButton = false })
         {
             if (Directory.Exists(path.Text)) dialog.SelectedPath = path.Text;
             if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -424,7 +424,7 @@ internal sealed class InstallerWindow : Form
         int gen = ++inspectGeneration;
         if (String.IsNullOrWhiteSpace(target))
         {
-            SetStatus("请选择Steam游戏目录", TextSecondary);
+            SetStatus("请选择游戏目录", TextSecondary);
             return;
         }
         SetStatus("正在检测目录状态…", TextMuted);
@@ -463,7 +463,7 @@ internal sealed class InstallerWindow : Form
         if (String.IsNullOrWhiteSpace(game))
         {
             status.ForeColor = StatusError;
-            status.Text = "请先选择Steam游戏目录。";
+            status.Text = "请先选择游戏目录。";
             browse.Focus();
             return;
         }

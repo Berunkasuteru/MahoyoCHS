@@ -1,6 +1,6 @@
 # MahoyoCHS
 
-《魔法使之夜》Windows Steam版简体中文补丁，仅供自用和朋友间非商业分享。适用Windows Steam 1.1（App ID `2052410`，Build ID `13060638`）。
+《魔法使之夜》Windows Steam版简体中文补丁，仅供自用和朋友间非商业分享。适用Windows Steam 1.1（Build ID `13060638`）和12月23日更新后的1.2（Build ID `27223256`）。
 
 **[下载最新版本](https://github.com/Berunkasuteru/MahoyoCHS/releases/latest)** · [问题反馈](https://github.com/Berunkasuteru/MahoyoCHS/issues)
 

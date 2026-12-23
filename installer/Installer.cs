@@ -15,10 +15,17 @@ using Microsoft.Win32;
 internal sealed class Manifest
 {
     public string app_id { get; set; }
+    public GameBuild[] builds { get; set; }
+    public Dictionary<string, Artifact> artifacts { get; set; }
+}
+
+internal sealed class GameBuild
+{
     public string build_id { get; set; }
+    public string version { get; set; }
+    public Dictionary<string, int> entry_counts { get; set; }
     public Dictionary<string, string> original_sha256 { get; set; }
     public Dictionary<string, Dictionary<string, string>> installed_sha256 { get; set; }
-    public Dictionary<string, Artifact> artifacts { get; set; }
 }
 
 internal sealed class Artifact
@@ -38,8 +45,8 @@ internal sealed class Bundle : IDisposable
         try
         {
             Manifest = new JavaScriptSerializer().Deserialize<Manifest>(ReadText("payload/manifest.json"));
-            Installer.Require(Manifest.app_id == SteamLibrary.AppId && Manifest.build_id == SteamLibrary.BuildId,
-                "补丁清单中的Steam版本不受支持。");
+            Installer.Require(Manifest.app_id == SteamLibrary.AppId && Manifest.builds != null && Manifest.builds.Length != 0,
+                "补丁清单中的游戏版本不受支持。");
         }
         catch
         {
@@ -84,7 +91,6 @@ internal sealed class Bundle : IDisposable
 internal static class SteamLibrary
 {
     internal const string AppId = "2052410";
-    internal const string BuildId = "13060638";
     private const string AppManifest = "appmanifest_" + AppId + ".acf";
     private static readonly string[] RegistryPaths = {
         @"HKEY_CURRENT_USER\SOFTWARE\Valve\Steam",
@@ -150,31 +156,15 @@ internal static class SteamLibrary
                error is InvalidCastException || error is KeyNotFoundException;
     }
 
+    // Steam metadata is not required: the archives themselves identify the game version.
     internal static DirectoryInfo Verify(string game)
     {
-        Installer.Require(!String.IsNullOrWhiteSpace(game), "请先选择Steam游戏目录。");
+        Installer.Require(!String.IsNullOrWhiteSpace(game), "请先选择游戏目录。");
         var path = new DirectoryInfo(Path.GetFullPath(game.Trim().Trim('"')));
-        DirectoryInfo common = path.Parent;
-        Installer.Require(path.Exists && common != null && common.Parent != null &&
-            common.Name.Equals("common", StringComparison.OrdinalIgnoreCase) &&
-            common.Parent.Name.Equals("steamapps", StringComparison.OrdinalIgnoreCase),
-            "请选择steamapps\\common下的游戏目录。");
-        string manifest = Path.Combine(common.Parent.FullName, AppManifest);
-        Installer.Require(File.Exists(manifest), "找不到Steam应用清单：" + AppManifest);
-        var app = ReadApp(manifest);
-        object appIdObj = null, installDirObj = null, buildIdObj = null;
-        Installer.Require(app.TryGetValue("appid", out appIdObj) &&
-            app.TryGetValue("installdir", out installDirObj) &&
-            app.TryGetValue("buildid", out buildIdObj),
-            "Steam应用清单缺少必要字段，请确认游戏已完整安装。");
-        string appId = appIdObj as string;
-        string installDir = installDirObj as string;
-        string buildId = buildIdObj as string;
-        Installer.Require(appId == AppId &&
-            path.Name.Equals(installDir, StringComparison.OrdinalIgnoreCase),
-            "所选游戏目录与Steam应用清单不符。");
-        Installer.Require(buildId == BuildId, "本补丁仅支持Steam Build ID " + BuildId +
-            "，所选游戏的Build ID为" + (buildId ?? "未知") + "。");
+        Installer.Require(path.Exists && path.Parent != null, "请选择《魔法使之夜》的游戏目录（不能是磁盘根目录）。");
+        foreach (string name in Installer.Archives)
+            Installer.Require(File.Exists(Path.Combine(path.FullName, name)),
+                "所选目录中没有" + name + "，请选择WoH.exe所在的游戏目录。");
         return path;
     }
 
@@ -244,17 +234,43 @@ internal sealed class InstallStatus
 
 internal static class Installer
 {
-    private static readonly string[] Archives = { "data00100.hfa", "data00200.hfa" };
+    internal static readonly string[] Archives = { "data00100.hfa", "data00200.hfa" };
     private const string Ctd = "script_text_zc.ctd";
-    private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性。";
+    private const string SteamRepair = "如需恢复原版，请在Steam中验证游戏文件的完整性；非Steam目录请换回原版文件。";
     private const int MaxDirectoryPathLength = 247;
     private const int MaxFilePathLength = 259;
     private enum BackupState { Incomplete, Verified, Invalid }
 
-    private static string CheckDerivedPaths(DirectoryInfo game, LegacyMigration migration, bool includeBackupTemp)
+    // Entry counts survive this patch, so they identify the game version even when another patch release is installed.
+    private static GameBuild DetectBuild(DirectoryInfo game, Manifest manifest)
+    {
+        var counts = Archives.ToDictionary(name => name, name => ReadEntryCount(Path.Combine(game.FullName, name)));
+        GameBuild build = manifest.builds.FirstOrDefault(item => Archives.All(name => item.entry_counts[name] == counts[name]));
+        Require(build != null, "游戏封包不属于受支持的版本（" +
+            String.Join("、", manifest.builds.Select(item => item.version + " / Build " + item.build_id)) + "）。" + SteamRepair);
+        return build;
+    }
+
+    private static int ReadEntryCount(string path)
+    {
+        using (var reader = new BinaryReader(File.OpenRead(path)))
+        {
+            byte[] header = reader.ReadBytes(16);
+            return header.Length == 16 && Encoding.ASCII.GetString(header, 0, 12) == "HUNEXGGEFA10"
+                ? BitConverter.ToInt32(header, 12) : -1;
+        }
+    }
+
+    // Releases up to v1.2 keep Build 13060638 backups directly in the game's backup folder.
+    private static string BackupDirectory(DirectoryInfo game, GameBuild build)
+    {
+        string root = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+        return build.build_id == "13060638" ? root : Path.Combine(root, build.build_id);
+    }
+
+    private static string CheckDerivedPaths(DirectoryInfo game, string backup, LegacyMigration migration, bool includeBackupTemp)
     {
         string sampleGuid = new string('0', 32);
-        string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
         string stage = Path.Combine(game.Parent.FullName, ".mahoyochs-" + sampleGuid);
 
         var checks = new List<Tuple<string, int, string>>();
@@ -293,13 +309,13 @@ internal static class Installer
         return "游戏目录路径过长，安装时生成的" + worst.Item3 + "路径长度将达到 " + worst.Item1.Length +
                " 字符，超出 Windows " + (worst.Item2 + 1) + " 字符上限（超出 " + worstOver + " 字符）。" +
                Environment.NewLine + "超长路径示例：" + worst.Item1 +
-               Environment.NewLine + "请将游戏移至较短的 Steam 库路径后再安装。";
+               Environment.NewLine + "请将游戏移至较短的路径后再安装。";
     }
 
     internal static InstallStatus InspectStatus(string path)
     {
         if (String.IsNullOrWhiteSpace(path))
-            return new InstallStatus("请先选择Steam游戏目录。", StatusTone.Neutral, null);
+            return new InstallStatus("请先选择游戏目录。", StatusTone.Neutral, null);
         DirectoryInfo game;
         try { game = SteamLibrary.Verify(path); }
         catch (PathTooLongException error)
@@ -311,7 +327,6 @@ internal static class Installer
             return new InstallStatus(error.Message, StatusTone.Error, null);
         }
 
-        VisualState visualState = VisualRedirects.Inspect(game.FullName);
         bool legacyPresent = false;
         bool legacyNeedsVerify = false;
         LegacyMigration migration = null;
@@ -324,21 +339,23 @@ internal static class Installer
 
         using (var bundle = new Bundle())
         {
-            Dictionary<string, string> original = bundle.Manifest.original_sha256;
-            Dictionary<string, Dictionary<string, string>> installed = bundle.Manifest.installed_sha256;
+            GameBuild build;
+            try { build = DetectBuild(game, bundle.Manifest); }
+            catch (InvalidDataException error)
+            {
+                return new InstallStatus("游戏版本不受支持（详见下方说明）", StatusTone.Error, null, error.Message);
+            }
+            VisualState visualState = VisualRedirects.Inspect(game.FullName, build.build_id);
+            Dictionary<string, string> original = build.original_sha256;
+            Dictionary<string, Dictionary<string, string>> installed = build.installed_sha256;
             var current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string name in Archives)
-            {
-                string file = Path.Combine(game.FullName, name);
-                if (!File.Exists(file))
-                    return new InstallStatus("缺少游戏封包：" + name, StatusTone.Error, null);
-                current[name] = HashFile(file);
-            }
+                current[name] = HashFile(Path.Combine(game.FullName, name));
             bool clean = Archives.All(name => current[name] == original[name]);
             bool isRedraw = Archives.All(name => current[name] == installed["redraw"][name]);
             bool isOrigWidth = Archives.All(name => current[name] == installed["original"][name]);
             bool isInstalled = isRedraw || isOrigWidth;
-            string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+            string backup = BackupDirectory(game, build);
             BackupState backups = InspectBackups(backup, original);
             bool hasBackup = backups == BackupState.Verified;
             if (isInstalled && !hasBackup)
@@ -346,7 +363,7 @@ internal static class Installer
                     "无法安全重装或卸载。" + SteamRepair);
             if (backups == BackupState.Invalid)
                 return new InstallStatus("原版备份校验失败，无法继续", StatusTone.Error, null, backup);
-            string pathError = CheckDerivedPaths(game, migration, clean && !hasBackup);
+            string pathError = CheckDerivedPaths(game, backup, migration, clean && !hasBackup);
             if (pathError != null)
                 return new InstallStatus("游戏目录路径过长，无法创建备份或暂存文件（详见下方说明）", StatusTone.Error, null, pathError);
 
@@ -364,7 +381,7 @@ internal static class Installer
             if (legacyPresent && (clean || isInstalled || hasBackup))
                 return new InstallStatus("检测到旧版澄空移植，点「安装」可自动迁移", StatusTone.Info, null);
             if (clean)
-                return new InstallStatus("未安装（Steam 1.1 原版就绪）", StatusTone.Neutral, null);
+                return new InstallStatus("未安装（" + build.version + " 原版就绪）", StatusTone.Neutral, null);
             if (hasBackup)
                 return new InstallStatus("检测到其他版本补丁（已有原版备份，点「安装」可直接升级）", StatusTone.Info,
                     visualState == VisualState.Japanese ? (bool?)true : (visualState == VisualState.Original ? (bool?)false : null));
@@ -389,11 +406,12 @@ internal static class Installer
     {
         VerifyGameClosed();
         LegacyMigration migration = install ? LegacyMigration.Inspect(game.FullName) : null;
-        VisualRedirects visuals = VisualRedirects.Prepare(game.FullName, install && japaneseVisuals);
         using (var bundle = new Bundle())
         {
-            Dictionary<string, string> original = bundle.Manifest.original_sha256;
-            Dictionary<string, Dictionary<string, string>> installed = bundle.Manifest.installed_sha256;
+            GameBuild build = DetectBuild(game, bundle.Manifest);
+            VisualRedirects visuals = VisualRedirects.Prepare(game.FullName, build.build_id, install && japaneseVisuals);
+            Dictionary<string, string> original = build.original_sha256;
+            Dictionary<string, Dictionary<string, string>> installed = build.installed_sha256;
             var before = Archives.ToDictionary(name => name, name => HashFile(Path.Combine(game.FullName, name)));
             bool clean = Archives.All(name => before[name] == original[name]);
             if (!install && clean)
@@ -410,7 +428,7 @@ internal static class Installer
                 return;
             }
 
-            string backup = Path.Combine(game.Parent.FullName, ".mahoyochs-backups", game.Name);
+            string backup = BackupDirectory(game, build);
             Dictionary<string, string> after = install ? installed[redraw ? "redraw" : "original"] : original;
             bool rebuildFromBackup = false;
             if (install)
@@ -424,7 +442,7 @@ internal static class Installer
                 Require(clean || alreadyInstalled || rebuildFromBackup,
                     "游戏封包与原版不符。如果装过其他补丁，请用其原安装器卸载。" + SteamRepair);
                 bool needsBackup = clean && !hasBackup;
-                string pathError = CheckDerivedPaths(game, migration, needsBackup);
+                string pathError = CheckDerivedPaths(game, backup, migration, needsBackup);
                 if (pathError != null) throw new PathTooLongException(pathError);
                 if (migration != null)
                 {
@@ -459,7 +477,7 @@ internal static class Installer
             }
             else
             {
-                string pathError = CheckDerivedPaths(game, null, false);
+                string pathError = CheckDerivedPaths(game, backup, null, false);
                 if (pathError != null) throw new PathTooLongException(pathError);
                 bool recognized = Archives.All(name =>
                     before[name] == original[name] ||
@@ -524,7 +542,7 @@ internal static class Installer
             {
                 if (!keepStage) CleanStage(stage, log);
             }
-            log(install ? "安装成功。请从Steam启动游戏，并选择简体中文。"
+            log(install ? "安装成功。请启动游戏，并选择简体中文。"
                         : "卸载成功。原版封包均已还原并通过校验。");
         }
     }
@@ -837,32 +855,61 @@ internal sealed class VisualRedirects
         }
     }
 
-    // Verified against Steam 1.1 (App ID 2052410, Build ID 13060638).
-    private static readonly ArchiveSpec[] Specs =
+    // Verified against App ID 2052410, keyed by Steam Build ID.
+    private static readonly Dictionary<string, ArchiveSpec[]> Specs = new Dictionary<string, ArchiveSpec[]>
     {
-        new ArchiveSpec(
-            "data00000.hfa",
-            "日文原版标题Logo",
-            "简体中文标题Logo",
-            140048,
-            "e325724707d050536fbf1850eaea040ec16626f42e718e0e2afe72b442ced02c",
-            "48f3d1287b0c372aff73b8cbae99e49a575d2a1e9df61f12c03739043c103c7e",
-            new[]
-            {
-                new EntryPatch("title_titlelogo_zc.cbg", 9616, 22954059u, 328244u, 22555442u, 398617u),
-                new EntryPatch("title_titlelogo_b_zc.cbg", 10128, 24283763u, 285437u, 23882967u, 400796u),
-            }),
-        new ArchiveSpec(
-            "data02900.hfa",
-            "日文原版OP",
-            "简体中文OP",
-            528,
-            "52ea234c29b4315cf6f389e16f95a9a31681900ae5a1d17d2e8160c448ca8ac8",
-            "8b7b687a9d2c4207f27025581573dca624d04b8e7cc9553995113f50c352ccf3",
-            new[]
-            {
-                new EntryPatch("opening_zc.mp4", 272, 783887546u, 391673487u, 391775502u, 392112044u),
-            }),
+        { "13060638", new[]
+        {
+            new ArchiveSpec(
+                "data00000.hfa",
+                "日文原版标题Logo",
+                "简体中文标题Logo",
+                140048,
+                "e325724707d050536fbf1850eaea040ec16626f42e718e0e2afe72b442ced02c",
+                "48f3d1287b0c372aff73b8cbae99e49a575d2a1e9df61f12c03739043c103c7e",
+                new[]
+                {
+                    new EntryPatch("title_titlelogo_zc.cbg", 9616, 22954059u, 328244u, 22555442u, 398617u),
+                    new EntryPatch("title_titlelogo_b_zc.cbg", 10128, 24283763u, 285437u, 23882967u, 400796u),
+                }),
+            new ArchiveSpec(
+                "data02900.hfa",
+                "日文原版OP",
+                "简体中文OP",
+                528,
+                "52ea234c29b4315cf6f389e16f95a9a31681900ae5a1d17d2e8160c448ca8ac8",
+                "8b7b687a9d2c4207f27025581573dca624d04b8e7cc9553995113f50c352ccf3",
+                new[]
+                {
+                    new EntryPatch("opening_zc.mp4", 272, 783887546u, 391673487u, 391775502u, 392112044u),
+                }),
+        } },
+        { "27223256", new[]
+        {
+            new ArchiveSpec(
+                "data00000.hfa",
+                "日文原版标题Logo",
+                "简体中文标题Logo",
+                147088,
+                "1a4ab3cc4e50936e45dad1ca85417ebad9352010d60c21086bb3a5c549bb89c4",
+                "c8e86413eb39781a1fbf5fb98173545a4a72f0d1bb392d0083e18ca9c276ca5b",
+                new[]
+                {
+                    new EntryPatch("title_titlelogo_zc.cbg", 10768, 26087140u, 328244u, 25397949u, 398617u),
+                    new EntryPatch("title_titlelogo_b_zc.cbg", 11408, 27684449u, 285437u, 27016048u, 400796u),
+                }),
+            new ArchiveSpec(
+                "data02900.hfa",
+                "日文原版OP",
+                "简体中文OP",
+                656,
+                "7073f6e4efc944fc8072501f0257c11fc9885b71c8bd88f10ce8d61ec2f3fff0",
+                "86476e3acfc843d22c1626ccda7912d5cee8aeba7176ef7969a21b1b57e7e3af",
+                new[]
+                {
+                    new EntryPatch("opening_zc.mp4", 400, 1029176103u, 391673487u, 391775502u, 392112044u),
+                }),
+        } },
     };
 
     private readonly List<PendingChange> changes;
@@ -876,11 +923,12 @@ internal sealed class VisualRedirects
 
     internal bool HasChanges { get { return changes.Count != 0; } }
 
-    internal static VisualState Inspect(string game)
+    internal static VisualState Inspect(string game, string buildId)
     {
         int japanese = 0;
         int original = 0;
-        foreach (ArchiveSpec spec in Specs)
+        ArchiveSpec[] specs = Specs[buildId];
+        foreach (ArchiveSpec spec in specs)
         {
             string file = Path.Combine(game, spec.FileName);
             if (!File.Exists(file)) return VisualState.Modified;
@@ -895,15 +943,15 @@ internal sealed class VisualRedirects
             catch (IOException) { return VisualState.Modified; }
             catch (UnauthorizedAccessException) { return VisualState.Modified; }
         }
-        if (japanese == Specs.Length) return VisualState.Japanese;
-        if (original == Specs.Length) return VisualState.Original;
+        if (japanese == specs.Length) return VisualState.Japanese;
+        if (original == specs.Length) return VisualState.Original;
         return VisualState.Partial;
     }
 
-    internal static VisualRedirects Prepare(string game, bool redirectToJapanese)
+    internal static VisualRedirects Prepare(string game, string buildId, bool redirectToJapanese)
     {
         var pending = new List<PendingChange>();
-        foreach (ArchiveSpec spec in Specs)
+        foreach (ArchiveSpec spec in Specs[buildId])
         {
             string file = Path.Combine(game, spec.FileName);
             if (!File.Exists(file))
@@ -918,7 +966,7 @@ internal sealed class VisualRedirects
             if (redirectToJapanese)
             {
                 if (isRedirected) continue;
-                Installer.Require(isOriginal, spec.FileName + "索引头与Steam 1.1原版不符（可能被其他Mod改过），无法切换" + spec.JapaneseLabel + "。本次未修改任何文件；可取消勾选该选项后重试，或在Steam中验证游戏文件的完整性。");
+                Installer.Require(isOriginal, spec.FileName + "索引头与原版不符（可能被其他Mod改过），无法切换" + spec.JapaneseLabel + "。本次未修改任何文件；可取消勾选该选项后重试，或在Steam中验证游戏文件的完整性。");
                 Installer.Require((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0, "暂不处理链接文件：" + spec.FileName);
                 byte[] next = BuildHeader(header, spec, true);
                 Installer.Require(Installer.HashBytes(next) == spec.RedirectedHeaderSha256, spec.FileName + "索引头构建校验失败。");
