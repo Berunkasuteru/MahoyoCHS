@@ -19,15 +19,6 @@
 
 ![PLOY 手记 · 多嘴双子](assets/twins.png)
 
-<details>
-<summary>再翻两页 · 六便士之歌和白雪</summary>
-
-![PLOY 手记 · 六便士之歌](assets/sixpence.png)
-
-![PLOY 手记 · 白雪](assets/snow-white.png)
-
-</details>
-
 ## 署名与致谢
 
 原PC版汉化由**澄空学园Type-Moon应援会**制作（[澄空原发布帖](https://bbs.sumisora.org/read.php?tid=11067646)）。
