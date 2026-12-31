@@ -10,22 +10,22 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("MahoyoCHS v1.2.1")]
+[assembly: AssemblyTitle("MahoyoCHS v1.3")]
 [assembly: AssemblyProduct("MahoyoCHS")]
 [assembly: AssemblyDescription("《魔法使之夜》Windows Steam版简体中文重译补丁")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
-[assembly: AssemblyInformationalVersion("1.2.1")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
 
 internal static class Program
 {
     internal const string ProjectUrl = "https://github.com/Berunkasuteru/MahoyoCHS";
 
     private const string Usage =
-        "MahoyoCHS v1.2.1\n" +
+        "MahoyoCHS v1.3\n" +
         "  MahoyoCHS.exe [--game-dir <游戏目录>]\n" +
-        "  MahoyoCHS.exe install <游戏目录> [--original-half-width] [--migrate-legacy] [--japanese-op-title]\n" +
-        "  MahoyoCHS.exe uninstall <游戏目录>\n" +
+        "  MahoyoCHS.exe install <游戏目录> [--original-half-width] [--migrate-legacy] [--isolate-unknown] [--japanese-op-title]\n" +
+        "  MahoyoCHS.exe uninstall|restore <游戏目录>\n" +
         "  --original-half-width 保留 Steam 原版半角字库。原版缺少 ä，Kärcher 中的 ä 会显示为方框。默认重绘模式可正常显示。";
 
     [STAThread]
@@ -49,8 +49,8 @@ internal static class Program
         }
         bool install = args[0] == "install";
         string[] options = args.Skip(2).ToArray();
-        if (args.Length < 2 || (!install && (args[0] != "uninstall" || options.Length != 0)) ||
-            options.Any(option => option != "--original-half-width" && option != "--migrate-legacy" && option != "--japanese-op-title") ||
+        if (args.Length < 2 || (!install && ((args[0] != "uninstall" && args[0] != "restore") || options.Length != 0)) ||
+            options.Any(option => option != "--original-half-width" && option != "--migrate-legacy" && option != "--isolate-unknown" && option != "--japanese-op-title") ||
             options.Distinct().Count() != options.Length)
         {
             Console.Error.WriteLine(Usage);
@@ -58,11 +58,8 @@ internal static class Program
         }
         try
         {
-            Func<string, bool> confirm = null;
-            if (options.Contains("--migrate-legacy"))
-                confirm = message => { Console.WriteLine(message); return true; };
             Installer.Run(args[1], install, !options.Contains("--original-half-width"),
-                options.Contains("--japanese-op-title"), Console.WriteLine, confirm);
+                options.Contains("--japanese-op-title"), Console.WriteLine, null, args[0]=="restore", options.Contains("--isolate-unknown"));
             return 0;
         }
         catch (Exception error)
@@ -107,7 +104,7 @@ internal sealed class InstallerWindow : Form
     private readonly Font smallFont;
     private readonly ToolTip tips = new ToolTip();
 
-    private const string DefaultDetailsText = "请先关闭游戏。安装完成后，启动游戏并选择简体中文。";
+    private const string DefaultDetailsText = "请核对游戏目录。支持拖入游戏文件夹或 WoH.exe，点击安装后才会写入。";
 
     private readonly BorderedBox pathBox;
     private readonly TextBox path = new TextBox { BorderStyle = BorderStyle.None, AccessibleName = "游戏目录" };
@@ -115,7 +112,7 @@ internal sealed class InstallerWindow : Form
     private readonly CheckBox japaneseVisuals = new CheckBox
     {
         Text = "还原日文原版OP与标题Logo（魔法使いの夜）",
-        Checked = true,
+        Checked = false,
         AutoSize = true,
         Cursor = Cursors.Hand
     };
@@ -151,7 +148,7 @@ internal sealed class InstallerWindow : Form
         titleFont = CreateUiFont(9.5f, FontStyle.Bold);
         smallFont = CreateUiFont(8.5f, FontStyle.Regular);
 
-        Text = "MahoyoCHS v1.2.1";
+        Text = "MahoyoCHS v1.3";
         AutoScaleMode = AutoScaleMode.None;
         Font = uiFont;
         BackColor = BgWindow;
@@ -183,7 +180,7 @@ internal sealed class InstallerWindow : Form
         };
         var buildTag = new Label
         {
-            Text = "支持 Steam 版 1.1 / 1.2",
+            Text = "Steam 1.1 / 1.2",
             Font = smallFont,
             ForeColor = TextMuted,
             AutoSize = true,
@@ -295,6 +292,18 @@ internal sealed class InstallerWindow : Form
         Resize += delegate { UpdateStatusWidth(); };
         inspectTimer.Tick += delegate { inspectTimer.Stop(); TriggerStatusRefresh(); };
         browse.Click += delegate { Browse(); };
+        AllowDrop = true;
+        DragEnter += delegate(object sender, DragEventArgs e) {
+            if (!busy && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect=DragDropEffects.Copy;
+        };
+        DragDrop += delegate(object sender, DragEventArgs e) {
+            var items=e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (busy || items==null || items.Length!=1) return;
+            string item=items[0];
+            if (Directory.Exists(item)) path.Text=item;
+            else if (File.Exists(item) && String.Equals(Path.GetFileName(item),"WoH.exe",StringComparison.OrdinalIgnoreCase))
+                path.Text=Path.GetDirectoryName(item);
+        };
         github.Click += delegate { OpenProjectPage(); };
         install.Click += async delegate { await Apply(true); };
         uninstall.Click += async delegate { await Apply(false); };
@@ -456,6 +465,14 @@ internal sealed class InstallerWindow : Form
         details.ScrollToCaret();
     }
 
+    private bool AskCompatibility(string message)
+    {
+        var result = MessageBox.Show(this, message, "安装与恢复", MessageBoxButtons.YesNoCancel,
+            MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (result == DialogResult.Cancel) throw new OperationCanceledException("已取消，未开始替换。");
+        return result == DialogResult.Yes;
+    }
+
     private async Task Apply(bool installing)
     {
         if (busy) return;
@@ -484,8 +501,7 @@ internal sealed class InstallerWindow : Form
         try
         {
             Func<string, bool> confirm = message => (bool)Invoke(new Func<bool>(() =>
-                MessageBox.Show(this, message, "迁移旧版澄空移植",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes));
+                AskCompatibility(message)));
             await Task.Run(() => Installer.Run(game, installing, true, useJapaneseVisuals, output.Report, confirm));
             status.ForeColor = StatusSuccess;
             status.Text = installing ? "安装完成" : "卸载完成";

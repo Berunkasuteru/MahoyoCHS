@@ -1,10 +1,32 @@
-# MahoyoCHS
+# 魔法使之夜 · 简体中文补丁
 
-《魔法使之夜》Windows Steam版简体中文补丁，仅供自用和朋友间非商业分享。适用Windows Steam 1.1（Build ID `13060638`）和12月23日更新后的1.2（Build ID `27223256`）。
+**[下载最新版本](https://github.com/Berunkasuteru/MahoyoCHS/releases/latest)**　·　[更新记录](CHANGELOG.md)　·　[问题反馈](https://github.com/Berunkasuteru/MahoyoCHS/issues)
 
-**[下载最新版本](https://github.com/Berunkasuteru/MahoyoCHS/releases/latest)** · [问题反馈](https://github.com/Berunkasuteru/MahoyoCHS/issues)
+适用于 Windows 上的 Steam 版 1.1 和 1.2。依据 Steam 日文原文重译，参考澄空学园 PC 版译本。仅供自用与朋友间非商业分享。
 
-v1.2依据Steam日文重译了正文，澄空PC版译本作为参照。安装器支持可选还原日文原版OP与标题Logo（魔法使いの夜）。解压后运行`MahoyoCHS.exe`即可安装或卸载；若此前装过替换启动器的旧版补丁，请先在Steam中验证游戏文件完整性。
+退出游戏，解压后双击 `MahoyoCHS.exe`，点击「安装」。进入游戏后选择「简体中文」。
+
+<details>
+<summary>安装与还原</summary>
+
+没有自动找到游戏时，把游戏文件夹拖进安装器即可。安装时可选日文原版片头和标题 Logo。
+
+支持 Steam 1.1（`13060638`）和 1.2（`27223256`）。1.1 的美术封包若不匹配，会保留原图，正文、排版和字库照常安装。
+
+请保留游戏目录旁的 `.mahoyochs-backups`，以便还原。
+
+</details>
+
+![PLOY 手记 · 多嘴双子](assets/twins.png)
+
+<details>
+<summary>再翻两页 · 六便士之歌和白雪</summary>
+
+![PLOY 手记 · 六便士之歌](assets/sixpence.png)
+
+![PLOY 手记 · 白雪](assets/snow-white.png)
+
+</details>
 
 ## 署名与致谢
 

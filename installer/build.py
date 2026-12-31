@@ -1,7 +1,6 @@
 """Compile a single Windows executable from the patch data in a release ZIP."""
 
 from argparse import ArgumentParser
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from os import environ
@@ -21,11 +20,6 @@ REFERENCES = (
 )
 
 
-def utc_timestamp():
-    now = datetime.now(timezone.utc)
-    return (now.year, now.month, now.day, now.hour, now.minute, now.second - (now.second % 2))
-
-
 def write_utc(archive, name, data, stamp):
     info = ZipInfo(name, stamp)
     info.create_system = 0
@@ -43,7 +37,7 @@ def embed(source, resource, stamp):
 
         font_pages = {f"FONT_zc_{n:03}.mzx" for n in range(35)}
         font_pages.update(f"FONT_zc_font3_{n:02}.mzx" for n in range(13))
-        runtime_artifacts = font_pages | {"FONT_zc_H00.mzx", "FONT_zc_H01.mzx", "script_text_zc.ctd"}
+        runtime_artifacts = font_pages | {"Font020000.ccit", "FONT_zc_H01_original.mzx"} | {"data02000.hfa.delta", "data02002.hfa.delta"} | {"FONT_zc_H00.mzx", "FONT_zc_H01.mzx", "script_text_zc.ctd"}
         expected = runtime_artifacts | {"script_text_zc.utf8"}
         if set(manifest["artifacts"]) != expected:
             raise ValueError("The release manifest has missing or unexpected payload files.")
@@ -72,31 +66,34 @@ def main():
         raise ValueError(f"Output already exists: {package}")
 
     framework = Path(environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319"
-    stamp = utc_timestamp()
+    roslyn = Path(environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/2022/BuildTools/MSBuild/Current/Bin/Roslyn/csc.exe"
+    compiler = Path(environ.get("MAHOYO_CSC", roslyn))
+    if not compiler.is_file():
+        raise FileNotFoundError("Set MAHOYO_CSC to the path of a Roslyn csc.exe.")
+    stamp = (2026, 12, 31, 0, 0, 0)
+    icon = SOURCE / "Aoko.ico"
+    readme = SOURCE / "README.md"
+    if not readme.is_file():
+        readme = SOURCE.parent / "README.md"
     with TemporaryDirectory(prefix=".mahoyochs-build-", dir=output.parent) as name:
         root = Path(name).resolve()
         resource = root / "payload.zip"
         executable = root / output.name
         embed(args.release, resource, stamp)
-        icon = SOURCE / "Aoko.ico"
-        icon_arg = [f"/win32icon:{icon}"] if icon.is_file() else []
         run([
-            str(framework / "csc.exe"),
+            str(compiler), "/deterministic+", "/pathmap:" + str(SOURCE) + "=Build",
             "/nologo", "/utf8output", "/codepage:65001", "/langversion:5",
             "/target:winexe", "/optimize+", "/warnaserror+",
             f"/out:{executable}", f"/resource:{resource},MahoyoCHS.Payload",
-            *icon_arg,
+            *([f"/win32icon:{icon}"] if icon.is_file() else []),
             f"/win32manifest:{SOURCE / 'app.manifest'}",
             *(f"/reference:{framework / lib}" for lib in REFERENCES),
-            str(SOURCE / "Installer.cs"), str(SOURCE / "LegacyMigration.cs"), str(SOURCE / "Program.cs"),
+            str(SOURCE / "Installer.cs"), str(SOURCE / "LegacyMigration.cs"), str(SOURCE / "Program.cs"), str(SOURCE / "兼容安装.cs"),
         ], check=True)
         if package is not None:
             archive = root / package.name
             with ZipFile(archive, "x", ZIP_DEFLATED) as release:
                 write_utc(release, "MahoyoCHS.exe", executable.read_bytes(), stamp)
-                readme = SOURCE / "README.md"
-                if not readme.is_file():
-                    readme = SOURCE.parent / "README.md"
                 write_utc(release, "README.md", readme.read_bytes(), stamp)
             archive.rename(package)
         executable.rename(output)
